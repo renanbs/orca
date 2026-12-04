@@ -220,13 +220,7 @@ async function attemptAutoContinue(
               {
                 kind: 'batch',
                 reads: [
-                  {
-                    kind: 'failed-turn-live',
-                    turnItemId: request.id,
-                    ...(journal.queuedMessages.waitingCount() !== 0
-                      ? { ensureWaitingCards: true as const }
-                      : {})
-                  },
+                  { kind: 'failed-turn-live', turnItemId: request.id },
                   ...(reported === null
                     ? [
                         {
@@ -245,9 +239,7 @@ async function attemptAutoContinue(
           if (guard.signal.aborted || !isLiveChat()) {
             throw new RestartContinuationSupersededError()
           }
-          const liveRes = batch.results[0]
-          const tagRes = batch.results[1]
-          const pendingRes = batch.results[2]
+          const [liveRes, tagRes, pendingRes] = batch.results
           const acceptedBefore = tagRes?.kind === 'submission-with-tag' ? tagRes.messageId : null
           if (
             acceptedBefore !== null &&
@@ -263,7 +255,17 @@ async function attemptAutoContinue(
           }
           if (
             (pendingRes?.kind === 'has-pending-submission' && pendingRes.answer) ||
-            (await guard.race(journal.reads.runningTurn(readOpts))) !== null
+            (await guard.race(journal.reads.runningTurn(readOpts))) !== null ||
+            (liveRes.waitingCardsReady === false &&
+              journal.queuedMessages.waitingCount() !== 0 &&
+              !(
+                await guard.race(
+                  journal.reads.input(
+                    { kind: 'failed-turn-live', turnItemId: request.id, ensureWaitingCards: true },
+                    readOpts
+                  )
+                )
+              ).answer)
           ) {
             throw new RestartContinuationSupersededError()
           }

@@ -111,7 +111,11 @@ export function backfillJournalWaitingCards(
   sessionId: string
 ): { kind: 'waiting-cards-page'; more: boolean } {
   const kind = 'waiting-cards-page'
-  if (hasJournalWaitingIndex(db) || journalWaitingCardsReady(db, sessionId)) {
+  if (
+    hasJournalWaitingIndex(db) ||
+    journalWaitingCardsReady(db, sessionId) ||
+    !db.prepare('SELECT 1 FROM journal_chat_state WHERE session_id=?').get(sessionId)
+  ) {
     return { kind, more: false }
   }
   const cursor = db

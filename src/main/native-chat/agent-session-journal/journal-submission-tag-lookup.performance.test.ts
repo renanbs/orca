@@ -8,6 +8,7 @@ import {
   backfillJournalWaitingCards,
   journalWaitingCardsReady
 } from './database/journal-waiting-cards-index'
+import { createJournalBackfillRunner, requestJournalSqlPoint } from './journal-sql-point-request'
 import { agentSessionRecordFixture } from '../testing/agent-session-record-test-fixture'
 import { deleteJournalDomainChatRowsPage } from './journal-domain-import-discard'
 import { journalDomainInputEligibility } from './journal-domain-input-eligibility'
@@ -289,7 +290,7 @@ it('installs zero triggers on journal_submission_attempts, avoids probes on unta
   expect(tagCount(database)).toBe(0)
 })
 
-it('reads userStopInForce without scanning failed-turn journal_items on fresh and upgraded v2 schemas', () => {
+it('reads userStopInForce without scanning failed-turn journal_items on fresh and upgraded v2 schemas', async () => {
   for (const upgradedV2 of [false, true]) {
     db?.close()
     const database = new Database(':memory:')
@@ -538,16 +539,13 @@ it('reads userStopInForce without scanning failed-turn journal_items on fresh an
     }
 
     const refused = (reason: string) => ({ kind: 'refused', refusal: { details: { reason } } })
+    const clearTable = (table: string) =>
+      realPrepare(`DELETE FROM ${table} WHERE session_id=? AND epoch=?`).run(SESSION, EPOCH)
     const delItem = (id: string) =>
       realPrepare('DELETE FROM journal_items WHERE session_id=? AND epoch=? AND item_id=?').run(
         SESSION,
         EPOCH,
         id
-      )
-    const clearLeases = () =>
-      realPrepare('DELETE FROM journal_edit_leases WHERE session_id=? AND epoch=?').run(
-        SESSION,
-        EPOCH
       )
     const insertLease = realPrepare(
       `INSERT INTO journal_edit_leases(session_id, epoch, owner_id, caller_key, edit_id, message_id, card_revision, expires_at) VALUES (?, ?, 'owner-1', 'caller-1', ?, ?, 1, ?)`
@@ -670,7 +668,7 @@ it('reads userStopInForce without scanning failed-turn journal_items on fresh an
     expect(admitTagged('1700000003002-0123456789abcdef0123456789abcdef').value).toMatchObject(
       refused('claimConflicted')
     )
-    clearLeases()
+    clearTable('journal_edit_leases')
 
     // 64 held waiting cards + 1 eligible card behind 2,000 returned cards takes 2 batched statements (1 + 64) with zero payload_json projection.
     for (let i = 131; i <= 2001; i++) {
@@ -688,11 +686,6 @@ it('reads userStopInForce without scanning failed-turn journal_items on fresh an
     }
     insertTailWait.run(SESSION, EPOCH, 'wait-tail-65', 2065, cardPayload)
     insertLease.run(SESSION, EPOCH, 'edit-late', 'ret-after', 1_800_000_000_000)
-    const clearCards = () =>
-      realPrepare('DELETE FROM journal_queue_cards WHERE session_id=? AND epoch=?').run(
-        SESSION,
-        EPOCH
-      )
     const baseSel = { reopenFloor: null, now: 1_700_000_000_000, steer: false }
     const pickWaiting = () =>
       nextJournalDomainQueueCard(database, target, {
@@ -712,20 +705,18 @@ it('reads userStopInForce without scanning failed-turn journal_items on fresh an
     expect(explain(waitingQueries[0]!, 1_700_000_000_000, SESSION, EPOCH)).toContain(
       upgradedV2 ? 'SEARCH w USING PRIMARY KEY' : 'USING INDEX journal_queue_waiting'
     )
-    clearLeases()
+    clearTable('journal_edit_leases')
     preparedSql.length = 0
     expect(
       admitTagged('1700000003007-0123456789abcdef0123456789abcdef', false).value
     ).toMatchObject(refused('continuationSuperseded'))
     expect(preparedSql.filter((sql) => sql.includes("AND card.state='waiting'"))).toHaveLength(2)
 
-    // Pre-upgrade returned prefix on upgraded v2: 0 startup scan, bounded 256-row backfill, then PK-only waiting lookup (0 returned rows visited).
+    // Pre-upgrade returned prefix on upgraded v2: 0 startup scan, vetoed cold batch runs 0 backfill, eligible read completes 256-row backfill, deleted chat leaves 0 cursor rows.
     if (upgradedV2) {
       const preDb = new Database(':memory:')
-      preDb.exec(JOURNAL_DOMAIN_SCHEMA_001)
-      preDb.pragma('user_version = 2')
       preDb.exec(
-        `INSERT INTO journal_chat_state(session_id,workspace_id,epoch,last_sequence) VALUES('${SESSION}','ws-1','${EPOCH}',10)`
+        `${JOURNAL_DOMAIN_SCHEMA_001}; PRAGMA user_version = 2; INSERT INTO journal_chat_state(session_id,workspace_id,epoch,last_sequence) VALUES('${SESSION}','ws-1','${EPOCH}',10); INSERT INTO journal_items(session_id,epoch,item_id,ordinal,revision,sequence,sequence_index,owner_fence,hidden,root,kind,turn_marker,turn_id,turn_item_id,payload_json) VALUES('${SESSION}','${EPOCH}','turn-failed',0,1,1,0,1,0,1,'turn',1,'turn-failed','turn-failed','{"itemId":"turn-failed","kind":"turn","revision":1,"sequence":1,"sequenceIndex":0,"body":{"kind":"turn","turnId":"turn-failed","state":"completed","outcome":"failure","startedAt":1,"completedAt":2}}');`
       )
       const insPre = preDb.prepare(
         `INSERT INTO journal_queue_cards(session_id,epoch,message_id,revision,state,position,payload_json) VALUES(?,?,?,1,?,?,?)`
@@ -736,19 +727,71 @@ it('reads userStopInForce without scanning failed-turn journal_items on fresh an
       insPre.run(SESSION, EPOCH, 'pre-wait', 'waiting', 1_001, cardPayload)
       migrateJournalDomainSchema(preDb)
       expect(journalWaitingCardsReady(preDb, SESSION)).toBe(false)
-      let pages = 0
-      while (backfillJournalWaitingCards(preDb, SESSION).more) {
-        pages += 1
-      }
-      expect(pages).toBe(3)
-      expect(journalWaitingCardsReady(preDb, SESSION)).toBe(true)
+      const kinds: string[] = []
+      const runner = createJournalBackfillRunner(
+        () => ({
+          maintain: async (op) => {
+            kinds.push(op.kind)
+            return backfillJournalWaitingCards(
+              preDb,
+              op.kind === 'waiting-cards-page' ? op.sessionId : ''
+            )
+          }
+        }),
+        new AbortController().signal
+      )
+      const preRead = (operation: Parameters<typeof readJournalSqlInput>[1]) =>
+        requestJournalSqlPoint(
+          async () => ({
+            type: 'point',
+            id: 1,
+            result: {
+              kind: 'input-read',
+              result: readJournalSqlInput(new JournalSqlScope(preDb, SESSION, EPOCH), operation)
+            }
+          }),
+          { sessionId: SESSION, operation: { kind: 'input-read', operation } },
+          undefined,
+          undefined,
+          runner
+        )
+      expect(
+        await preRead({
+          kind: 'batch',
+          reads: [
+            { kind: 'failed-turn-live', turnItemId: 'turn-failed' },
+            { kind: 'has-pending-submission' }
+          ]
+        })
+      ).toMatchObject({
+        result: { results: [{ answer: true, waitingCardsReady: false }, { answer: false }] }
+      })
+      expect(kinds).toEqual([])
+      expect(
+        await preRead({
+          kind: 'failed-turn-live',
+          turnItemId: 'turn-failed',
+          ensureWaitingCards: true
+        })
+      ).toMatchObject({ result: { answer: true, waitingCardsReady: true } })
+      expect(kinds).toEqual(Array(4).fill('waiting-cards-page'))
       expect(
         nextJournalDomainQueueCard(preDb, target, {
           ...baseSel,
           automatic: false,
           waitingOnly: true
         })
-      ).toEqual({ kind: 'selected', card: { position: 1_001, messageId: 'pre-wait' } })
+      ).toEqual({
+        kind: 'selected',
+        card: { position: 1_001, messageId: 'pre-wait' }
+      })
+      preDb.prepare('DELETE FROM journal_chat_state WHERE session_id=?').run(SESSION)
+      expect(backfillJournalWaitingCards(preDb, SESSION).more).toBe(false)
+      expect(
+        preDb
+          .prepare('SELECT 1 FROM journal_waiting_cards_backfill WHERE session_id=?')
+          .get(SESSION)
+      ).toBeUndefined()
       preDb.close()
     }
 
@@ -758,7 +801,7 @@ it('reads userStopInForce without scanning failed-turn journal_items on fresh an
       body: { kind: 'message', role: 'user', blocks: [{ type: 'text', text: 'x'.repeat(65_536) }] }
     })
     for (const n of [100, 1_000]) {
-      clearCards()
+      clearTable('journal_queue_cards')
       for (let i = 1; i <= n; i++) {
         insertTailWait.run(SESSION, EPOCH, `wait-big-${i}`, i, bigPayload)
         insertCard.run(SESSION, EPOCH, `ret-big-${i}`, n + i, 'NOT_VALID_JSON')
@@ -785,23 +828,26 @@ it('reads userStopInForce without scanning failed-turn journal_items on fresh an
     for (let i = 0; i < 1_005; i++) {
       deep = [deep]
     }
-    const deepPayload = JSON.stringify({
-      ...JSON.parse(cardPayload),
-      body: {
-        kind: 'message',
-        role: 'user',
-        blocks: [{ type: 'tool-call', name: 'x', input: deep }]
-      }
-    })
-    clearCards()
-    insertTailWait.run(SESSION, EPOCH, 'wait-deep', 1, deepPayload)
+    const deepBody = {
+      kind: 'message',
+      role: 'user',
+      blocks: [{ type: 'tool-call', name: 'x', input: deep }]
+    }
+    clearTable('journal_queue_cards')
+    insertTailWait.run(
+      SESSION,
+      EPOCH,
+      'wait-deep',
+      1,
+      JSON.stringify({ ...JSON.parse(cardPayload), body: deepBody })
+    )
     expect(pickWaiting()).toEqual({
       kind: 'selected',
       card: { position: 1, messageId: 'wait-deep' }
     })
 
     // Lazy card decoding: with 64 waiting cards and an edit lease on card 1, automatic selection decodes 0 card bodies.
-    clearCards()
+    clearTable('journal_queue_cards')
     for (let i = 1; i <= 64; i++) {
       insertTailWait.run(SESSION, EPOCH, `wait-${i}`, i, i === 1 ? cardPayload : 'NOT_VALID_JSON')
     }

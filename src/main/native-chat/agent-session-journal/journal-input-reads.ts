@@ -85,7 +85,12 @@ export type JournalInputSingleReadResult =
         | 'user-stop-unresumed'
       answer: boolean
     }
-  | { kind: 'failed-turn-live'; answer: boolean; waitingCardsPending?: true }
+  | {
+      kind: 'failed-turn-live'
+      answer: boolean
+      waitingCardsReady?: boolean
+      waitingCardsPending?: true
+    }
   | { kind: 'submission-with-tag'; messageId: string | null }
   | { kind: 'newest-turn'; turn: AgentJournalTurnLifecycle | null }
   | { kind: 'earlier-operations'; earliestSequence: number | null }
