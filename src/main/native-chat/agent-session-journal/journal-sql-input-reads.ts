@@ -90,7 +90,10 @@ function readInput(
       let waitingCardsCovered: { epoch: string; position: number; messageId: string } | undefined
       if (answer) {
         const coverage = journalWaitingCardsCoverage(scope.db, scope.sessionId, scope.epoch)
-        if (coverage.kind === 'none') {
+        if (
+          coverage.kind === 'none' ||
+          (coverage.kind === 'prefix' && operation.ensureWaitingCards !== true)
+        ) {
           waitingCardsReady = false
         } else if (coverage.kind === 'prefix') {
           const checkNow = operation.now ?? Date.now()

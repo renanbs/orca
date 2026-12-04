@@ -137,7 +137,7 @@ it('keeps deciding head cards at 1 foreground page and no-decision held prefixes
             runner
           )
 
-        // Vetoed cold batch reads waitingCardsReady=false without running any backfill.
+        // Vetoed cold batch reads waitingCardsReady=false without running any backfill or card visits.
         expect(
           await readPoint({
             kind: 'batch',
@@ -150,6 +150,33 @@ it('keeps deciding head cards at 1 foreground page and no-decision held prefixes
           result: { results: [{ answer: true, waitingCardsReady: false }, { answer: false }] }
         })
         expect(kinds).toEqual([])
+        expect(visits()).toBe(0)
+
+        // Even on a partially covered queue with a pending submission veto, the initial batch visits 0 cards (and repeating it still visits 0).
+        if (heldPrefix) {
+          backfillJournalWaitingCards(db, SESSION)
+          expect(journalWaitingCardsReady(db, SESSION, EPOCH)).toBe(false)
+          db.prepare(
+            `INSERT INTO journal_submission_attempts(session_id,epoch,message_id,attempt_sequence,attempt_index,current,item_id,ordinal,submitted_at,fingerprint,dispatch_state,admitted_personal,payload_json)
+             VALUES(?,?, 'pend-veto', 1, 0, 1, 'orca:pend-veto', 0, 1, 'fp', 'pending', 0, '{"origin":"host"}')`
+          ).run(SESSION, EPOCH)
+          for (let attempt = 0; attempt < 2; attempt++) {
+            expect(
+              await readPoint({
+                kind: 'batch',
+                reads: [
+                  { kind: 'failed-turn-live', turnItemId: 'turn-failed' },
+                  { kind: 'has-pending-submission' }
+                ]
+              })
+            ).toMatchObject({
+              result: { results: [{ answer: true, waitingCardsReady: false }, { answer: true }] }
+            })
+          }
+          expect(visits()).toBe(0)
+          expect(kinds).toEqual([])
+          db.prepare("DELETE FROM journal_submission_attempts WHERE message_id='pend-veto'").run()
+        }
 
         expect(
           await readPoint({

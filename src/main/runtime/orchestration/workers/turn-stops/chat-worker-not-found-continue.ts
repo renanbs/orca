@@ -258,8 +258,7 @@ async function attemptAutoContinue(
             turnItemId: request.id,
             ensureWaitingCards: true as const,
             now: now(),
-            reopenFloor: journal.reopenFloor(),
-            waitingAfter: liveRes.waitingCardsCovered
+            reopenFloor: journal.reopenFloor()
           }
           if (
             (pendingRes?.kind === 'has-pending-submission' && pendingRes.answer) ||
