@@ -9,6 +9,8 @@ import { journalInputOrder, type JournalInputOrder } from './input-order/journal
 import { memoryJournalMap } from './journal-memory-collections'
 import { agentJournalSubmissionKey } from '../../../shared/agent-session/journal/agent-session-journal-item-key'
 
+export type JournalWaitingCursor = { epoch: string; position: number; messageId: string }
+
 /** One named input-evidence population; each answer is a plain record of the same kind. */
 export type JournalInputSingleRead =
   | { kind: 'first-queued' }
@@ -25,6 +27,7 @@ export type JournalInputSingleRead =
       ensureWaitingCards?: true
       now?: number
       reopenFloor?: AgentJournalCursor | null
+      waitingAfter?: JournalWaitingCursor
     }
   | { kind: 'accepted-submissions' }
   | { kind: 'capture-keys'; present: readonly string[] }
@@ -96,6 +99,7 @@ export type JournalInputSingleReadResult =
       kind: 'failed-turn-live'
       answer: boolean
       waitingCardsReady?: boolean
+      waitingCardsCovered?: JournalWaitingCursor
       waitingCardsPending?: true
     }
   | { kind: 'submission-with-tag'; messageId: string | null }

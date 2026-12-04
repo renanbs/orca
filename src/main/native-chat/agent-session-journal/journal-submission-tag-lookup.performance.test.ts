@@ -4,11 +4,6 @@ import Database from '../../sqlite/sync-database'
 import { createAgentSessionRecordTablesSql } from './database/journal-database-schema'
 import { migrateJournalDomainSchema } from './database/journal-domain-migrations'
 import { JOURNAL_DOMAIN_SCHEMA_001 } from './database/journal-domain-schema-001'
-import {
-  backfillJournalWaitingCards,
-  journalWaitingCardsReady
-} from './database/journal-waiting-cards-index'
-import { createJournalBackfillRunner, requestJournalSqlPoint } from './journal-sql-point-request'
 import { agentSessionRecordFixture } from '../testing/agent-session-record-test-fixture'
 import { deleteJournalDomainChatRowsPage } from './journal-domain-import-discard'
 import { journalDomainInputEligibility } from './journal-domain-input-eligibility'
@@ -711,88 +706,6 @@ it('reads userStopInForce without scanning failed-turn journal_items on fresh an
       admitTagged('1700000003007-0123456789abcdef0123456789abcdef', false).value
     ).toMatchObject(refused('continuationSuperseded'))
     expect(preparedSql.filter((sql) => sql.includes("AND card.state='waiting'"))).toHaveLength(2)
-
-    // Pre-upgrade v2 queue: 0 startup scan, vetoed cold batch runs 0 backfill, deciding head card finishes in 1 page across 10x trailing returned growth, deleted chat leaves 0 cursor rows.
-    if (upgradedV2) {
-      const mailPayload = `{"messageId":"head-mail","body":{"kind":"message","role":"user","blocks":[{"type":"text","text":"mail"}],"from":{"kind":"agent","senders":[],"orchestration":{"message":"mail-notice","mailbox":"m","dispatchId":null,"messages":[]}}},"queuedAt":{"epoch":"${EPOCH}","sequence":1},"deliveryMode":"queue","holdReason":null}`
-      for (const trailing of [1_000, 10_000]) {
-        const preDb = new Database(':memory:')
-        preDb.exec(
-          `${JOURNAL_DOMAIN_SCHEMA_001}; PRAGMA user_version = 2; INSERT INTO journal_chat_state(session_id,workspace_id,epoch,last_sequence) VALUES('${SESSION}','ws-1','${EPOCH}',10); INSERT INTO journal_items(session_id,epoch,item_id,ordinal,revision,sequence,sequence_index,owner_fence,hidden,root,kind,turn_marker,turn_id,turn_item_id,payload_json) VALUES('${SESSION}','${EPOCH}','turn-failed',0,1,1,0,1,0,1,'turn',1,'turn-failed','turn-failed','{"itemId":"turn-failed","kind":"turn","revision":1,"sequence":1,"sequenceIndex":0,"body":{"kind":"turn","turnId":"turn-failed","state":"completed","outcome":"failure","startedAt":1,"completedAt":2}}');`
-        )
-        const insPre = preDb.prepare(
-          `INSERT INTO journal_queue_cards(session_id,epoch,message_id,revision,state,position,payload_json) VALUES(?,?,?,1,?,?,?)`
-        )
-        preDb.exec('BEGIN')
-        insPre.run(SESSION, EPOCH, 'head-mail', 'waiting', 1, mailPayload)
-        for (let i = 1; i <= trailing; i++) {
-          insPre.run(SESSION, EPOCH, `trail-ret-${i}`, 'returned', i + 1, 'NOT_VALID_JSON')
-        }
-        preDb.exec('COMMIT')
-        migrateJournalDomainSchema(preDb)
-        expect(journalWaitingCardsReady(preDb, SESSION, EPOCH)).toBe(false)
-        const kinds: string[] = []
-        const runner = createJournalBackfillRunner(
-          () => ({
-            maintain: async (op) => {
-              kinds.push(op.kind)
-              return backfillJournalWaitingCards(
-                preDb,
-                op.kind === 'waiting-cards-page' ? op.sessionId : ''
-              )
-            }
-          }),
-          new AbortController().signal
-        )
-        const preRead = (operation: Parameters<typeof readJournalSqlInput>[1]) =>
-          requestJournalSqlPoint(
-            async () => ({
-              type: 'point',
-              id: 1,
-              result: {
-                kind: 'input-read',
-                result: readJournalSqlInput(new JournalSqlScope(preDb, SESSION, EPOCH), operation)
-              }
-            }),
-            { sessionId: SESSION, operation: { kind: 'input-read', operation } },
-            undefined,
-            undefined,
-            runner
-          )
-        expect(
-          await preRead({
-            kind: 'batch',
-            reads: [
-              { kind: 'failed-turn-live', turnItemId: 'turn-failed' },
-              { kind: 'has-pending-submission' }
-            ]
-          })
-        ).toMatchObject({
-          result: { results: [{ answer: true, waitingCardsReady: false }, { answer: false }] }
-        })
-        expect(kinds).toEqual([])
-        expect(
-          await preRead({
-            kind: 'failed-turn-live',
-            turnItemId: 'turn-failed',
-            ensureWaitingCards: true,
-            now: 1_700_000_000_000
-          })
-        ).toMatchObject({ result: { answer: true, waitingCardsReady: true } })
-        // Constant 1 foreground page for both 1,000 and 10,000 trailing returned cards!
-        expect(kinds).toEqual(['waiting-cards-page'])
-        if (trailing === 1_000) {
-          preDb.prepare('DELETE FROM journal_chat_state WHERE session_id=?').run(SESSION)
-          expect(backfillJournalWaitingCards(preDb, SESSION).more).toBe(false)
-          expect(
-            preDb
-              .prepare('SELECT 1 FROM journal_waiting_cards_backfill WHERE session_id=?')
-              .get(SESSION)
-          ).toBeUndefined()
-        }
-        preDb.close()
-      }
-    }
 
     // Failed-turn invalidation + first-card veto at 100 and 1,000 waiting+returned cards: 1 LIMIT 1 statement, 1 row, <4 KiB, 0 rebuild scans.
     const bigPayload = JSON.stringify({

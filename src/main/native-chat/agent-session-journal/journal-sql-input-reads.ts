@@ -87,31 +87,47 @@ function readInput(
     case 'failed-turn-live': {
       const answer = isJournalFailedTurnStillLive(scope.db, scope, operation.turnItemId)
       let waitingCardsReady = true
+      let waitingCardsCovered: { epoch: string; position: number; messageId: string } | undefined
       if (answer) {
         const coverage = journalWaitingCardsCoverage(scope.db, scope.sessionId, scope.epoch)
         if (coverage.kind === 'none') {
           waitingCardsReady = false
         } else if (coverage.kind === 'prefix') {
           const checkNow = operation.now ?? Date.now()
-          const decided = nextJournalDomainQueueCard(scope.db, scope, {
-            reopenFloor: operation.reopenFloor ?? null,
-            now: checkNow,
-            automatic: false,
-            steer: false,
-            waitingOnly: true,
-            knownNonUsageLimitTurnItemId: operation.turnItemId,
-            throughCursor: coverage
-          })
-          waitingCardsReady =
-            decided.kind === 'needs-custody' ||
-            decided.card !== null ||
-            hasJournalLiveEditHold(scope.db, scope, checkNow)
+          if (!hasJournalLiveEditHold(scope.db, scope, checkNow)) {
+            const after = operation.waitingAfter
+            const afterCursor =
+              after?.epoch === scope.epoch &&
+              (after.position < coverage.position ||
+                (after.position === coverage.position && after.messageId <= coverage.messageId))
+                ? { position: after.position, messageId: after.messageId }
+                : undefined
+            const decided = nextJournalDomainQueueCard(scope.db, scope, {
+              reopenFloor: operation.reopenFloor ?? null,
+              now: checkNow,
+              automatic: false,
+              steer: false,
+              waitingOnly: true,
+              knownNonUsageLimitTurnItemId: operation.turnItemId,
+              afterCursor,
+              throughCursor: coverage
+            })
+            waitingCardsReady = decided.kind === 'needs-custody' || decided.card !== null
+            if (!waitingCardsReady) {
+              waitingCardsCovered = {
+                epoch: scope.epoch,
+                position: coverage.position,
+                messageId: coverage.messageId
+              }
+            }
+          }
         }
       }
       return {
         kind: operation.kind,
         answer,
         ...(answer ? { waitingCardsReady } : {}),
+        ...(waitingCardsCovered ? { waitingCardsCovered } : {}),
         ...(operation.ensureWaitingCards === true && !waitingCardsReady
           ? { waitingCardsPending: true as const }
           : {})

@@ -1,4 +1,5 @@
 import { setImmediate } from 'node:timers/promises'
+import type { JournalInputSingleRead, JournalWaitingCursor } from './journal-input-reads'
 import type { JournalOutlineCache } from './journal-domain-outline'
 import type { JournalSqlOwner } from './journal-sql-owner'
 import type { JournalSqlPointRead } from './journal-sql-point-read'
@@ -12,37 +13,69 @@ export type BackfillPromptEligibility = (
   kind?: JournalBackfillPageKind
 ) => Promise<void>
 
-function resultNeedsWaitingBackfill(
+function waitingBackfillStatus(
   result: Extract<JournalSqlReaderReply, { type: 'point' }>['result']
-): boolean {
+): { pending: boolean; covered?: JournalWaitingCursor } {
   if (result.kind !== 'input-read') {
-    return false
+    return { pending: false }
   }
   const answers = result.result.kind === 'batch' ? result.result.results : [result.result]
-  return answers.some((item) => item.kind === 'failed-turn-live' && item.waitingCardsPending)
+  const item = answers.find(
+    (entry) => entry.kind === 'failed-turn-live' && entry.waitingCardsPending
+  )
+  return item?.kind === 'failed-turn-live'
+    ? { pending: true, covered: item.waitingCardsCovered }
+    : { pending: false }
+}
+
+function withWaitingAfter(
+  request: JournalSqlPointRead,
+  waitingAfter?: JournalWaitingCursor
+): JournalSqlPointRead {
+  if (!waitingAfter || request.operation.kind !== 'input-read') {
+    return request
+  }
+  const apply = (op: JournalInputSingleRead): JournalInputSingleRead =>
+    op.kind === 'failed-turn-live' && op.ensureWaitingCards ? { ...op, waitingAfter } : op
+  const { operation } = request.operation
+  return {
+    ...request,
+    operation: {
+      kind: 'input-read',
+      operation:
+        operation.kind === 'batch'
+          ? { kind: 'batch', reads: operation.reads.map(apply) }
+          : apply(operation)
+    }
+  }
 }
 
 export async function requestJournalSqlPoint(
-  read: () => Promise<JournalSqlReaderReply>,
+  read: (current?: JournalSqlPointRead) => Promise<JournalSqlReaderReply>,
   request: JournalSqlPointRead,
   signal?: AbortSignal,
   cacheOutline?: (cache: JournalOutlineCache) => void,
   backfillPromptEligibility?: BackfillPromptEligibility
 ) {
+  let waitingAfter: JournalWaitingCursor | undefined
   for (;;) {
-    const response = await read()
+    const response = await read(waitingAfter ? withWaitingAfter(request, waitingAfter) : request)
     if (response.type !== 'point') {
       throw new Error('journal reader returned no point result')
     }
     const { result } = response
+    const waiting = waitingBackfillStatus(result)
     if (result.kind === 'continuation-context' && result.context.promptEligibilityPending) {
       if (!backfillPromptEligibility) {
         throw new Error('continuation requires the journal prompt index')
       }
       await backfillPromptEligibility(request.sessionId, signal, 'prompt-eligibility-page')
-    } else if (resultNeedsWaitingBackfill(result)) {
+    } else if (waiting.pending) {
       if (!backfillPromptEligibility) {
         throw new Error('continuation requires the journal waiting-card index')
+      }
+      if (waiting.covered) {
+        waitingAfter = waiting.covered
       }
       await backfillPromptEligibility(request.sessionId, signal, 'waiting-cards-page')
     } else if (result.kind === 'conversation-outline' && result.cache) {
@@ -75,6 +108,7 @@ export async function completeJournalPromptEligibility(
   for (;;) {
     signal.throwIfAborted()
     const page = await writer.maintain({ kind, sessionId })
+    signal.throwIfAborted()
     if (!page || typeof page !== 'object' || !('kind' in page) || page.kind !== kind) {
       throw new Error(`journal writer returned no ${kind} page`)
     }

@@ -54,6 +54,8 @@ type JournalDomainQueueSelection = {
   knownNonUsageLimitTurnItemId?: string
   /** Skip returned cards via journal_queue_waiting when the caller checks live edit holds separately. */
   waitingOnly?: boolean
+  /** Resume a waitingOnly prefix scan strictly after an already-checked cursor. */
+  afterCursor?: { position: number; messageId: string }
   /** Upper bound when scanning a partially backfilled upgraded-v2 journal_waiting_cards prefix. */
   throughCursor?: { position: number; messageId: string }
 }
@@ -115,7 +117,7 @@ export function nextJournalDomainQueueCard(
     Boolean(pauseHead),
     fromClause
   )
-  let after: { position: number; messageId: string } | undefined
+  let after: { position: number; messageId: string } | undefined = selection.afterCursor
   let page = 0
   let pastUnavailableMail = false
   let sawEditHeld = false
@@ -123,7 +125,7 @@ export function nextJournalDomainQueueCard(
   let cachedUsageLimit: { turnItemId: string; value: boolean } | undefined
   for (;;) {
     // Probe 1 waiting card first so early-exit vetoes read 1 row; expand to 64 on held prefixes.
-    const batchLimit = selection.waitingOnly && page === 0 ? 1 : pageLimit
+    const batchLimit = selection.waitingOnly && page === 0 && !selection.afterCursor ? 1 : pageLimit
     page += 1
     const through = useWaitingTable ? selection.throughCursor : undefined
     const querySql = useWaitingTable
