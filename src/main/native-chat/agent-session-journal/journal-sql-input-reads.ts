@@ -1,13 +1,12 @@
 import { agentJournalSubmissionKey } from '../../../shared/agent-session/journal/agent-session-journal-item-key'
+import { hasJournalLiveEditHold } from './journal-domain-edit-leases'
 import {
   findJournalSubmissionWithTag,
   hasJournalUnresumedUserStop,
   isJournalFailedTurnStillLive
 } from './journal-domain-submission-tags'
-import {
-  hasJournalWaitingIndex,
-  journalWaitingCardsReady
-} from './database/journal-waiting-cards-index'
+import { nextJournalDomainQueueCard } from './journal-domain-submission-consume'
+import { journalWaitingCardsCoverage } from './database/journal-waiting-cards-index'
 import type {
   JournalInputRead,
   JournalInputReadResult,
@@ -87,10 +86,28 @@ function readInput(
       return { kind: operation.kind, answer: hasJournalUnresumedUserStop(scope.db, scope) }
     case 'failed-turn-live': {
       const answer = isJournalFailedTurnStillLive(scope.db, scope, operation.turnItemId)
-      const waitingCardsReady =
-        !answer ||
-        hasJournalWaitingIndex(scope.db) ||
-        journalWaitingCardsReady(scope.db, scope.sessionId)
+      let waitingCardsReady = true
+      if (answer) {
+        const coverage = journalWaitingCardsCoverage(scope.db, scope.sessionId, scope.epoch)
+        if (coverage.kind === 'none') {
+          waitingCardsReady = false
+        } else if (coverage.kind === 'prefix') {
+          const checkNow = operation.now ?? Date.now()
+          const decided = nextJournalDomainQueueCard(scope.db, scope, {
+            reopenFloor: operation.reopenFloor ?? null,
+            now: checkNow,
+            automatic: false,
+            steer: false,
+            waitingOnly: true,
+            knownNonUsageLimitTurnItemId: operation.turnItemId,
+            throughCursor: coverage
+          })
+          waitingCardsReady =
+            decided.kind === 'needs-custody' ||
+            decided.card !== null ||
+            hasJournalLiveEditHold(scope.db, scope, checkNow)
+        }
+      }
       return {
         kind: operation.kind,
         answer,

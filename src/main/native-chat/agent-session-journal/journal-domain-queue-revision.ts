@@ -35,7 +35,7 @@ export function readJournalDomainWaitingCardCount(
   sessionId: string,
   epoch: string
 ): number {
-  if (!hasJournalWaitingIndex(db) && journalWaitingCardsReady(db, sessionId)) {
+  if (!hasJournalWaitingIndex(db) && journalWaitingCardsReady(db, sessionId, epoch)) {
     const row = db
       .prepare('SELECT COUNT(*) AS count FROM journal_waiting_cards WHERE session_id=? AND epoch=?')
       .get(sessionId, epoch)

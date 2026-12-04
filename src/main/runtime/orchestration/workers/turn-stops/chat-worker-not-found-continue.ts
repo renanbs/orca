@@ -253,19 +253,19 @@ async function attemptAutoContinue(
           if (reported !== null || acceptedBefore !== null) {
             throw new ContinuationBudgetSpentError()
           }
+          const ensureWaiting = {
+            kind: 'failed-turn-live' as const,
+            turnItemId: request.id,
+            ensureWaitingCards: true as const,
+            now: now(),
+            reopenFloor: journal.reopenFloor()
+          }
           if (
             (pendingRes?.kind === 'has-pending-submission' && pendingRes.answer) ||
             (await guard.race(journal.reads.runningTurn(readOpts))) !== null ||
             (liveRes.waitingCardsReady === false &&
               journal.queuedMessages.waitingCount() !== 0 &&
-              !(
-                await guard.race(
-                  journal.reads.input(
-                    { kind: 'failed-turn-live', turnItemId: request.id, ensureWaitingCards: true },
-                    readOpts
-                  )
-                )
-              ).answer)
+              !(await guard.race(journal.reads.input(ensureWaiting, readOpts))).answer)
           ) {
             throw new RestartContinuationSupersededError()
           }

@@ -6,10 +6,7 @@ import type {
   AgentJournalSubmission
 } from '../../../shared/agent-session/journal/agent-session-journal-types'
 import { hasJournalLiveEditHold } from './journal-domain-edit-leases'
-import {
-  hasJournalWaitingIndex,
-  journalWaitingCardsReady
-} from './database/journal-waiting-cards-index'
+import { journalWaitingCardsCoverage } from './database/journal-waiting-cards-index'
 import { journalDomainNewestTurn } from './journal-domain-input-populations'
 import { nextJournalDomainQueueCard } from './journal-domain-submission-consume'
 import { journalDomainSubmission } from './journal-domain-status-inputs'
@@ -254,7 +251,8 @@ export function evaluateTaggedContinuationAdmission(
   let selectedCard: { position: number; messageId: string } | undefined
   let queueBlocksWithoutWaking = false
   if (!facts.noWaitingCards) {
-    if (!hasJournalWaitingIndex(db) && !journalWaitingCardsReady(db, scope.sessionId)) {
+    const coverage = journalWaitingCardsCoverage(db, scope.sessionId, scope.epoch)
+    if (coverage.kind === 'none') {
       return taggedContinuationConflictRefusal()
     }
     const next = nextJournalDomainQueueCard(db, scope, {
@@ -264,12 +262,16 @@ export function evaluateTaggedContinuationAdmission(
       steer: false,
       mail: facts.mail,
       waitingOnly: true,
+      ...(coverage.kind === 'prefix' ? { throughCursor: coverage } : {}),
       ...(input.knownNonUsageLimitTurnItemId !== undefined
         ? { knownNonUsageLimitTurnItemId: input.knownNonUsageLimitTurnItemId }
         : {})
     })
     if (next.kind === 'needs-custody') {
       return next
+    }
+    if (next.card === null && coverage.kind === 'prefix') {
+      return taggedContinuationConflictRefusal()
     }
     selectedCard = next.card ?? undefined
     queueBlocksWithoutWaking =

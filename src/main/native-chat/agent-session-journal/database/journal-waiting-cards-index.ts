@@ -92,64 +92,103 @@ export function ensureJournalWaitingCards(db: Database.Database): void {
   waitingTableByDb.set(db, true)
 }
 
-export function journalWaitingCardsReady(db: Database.Database, sessionId: string): boolean {
-  if (!hasJournalWaitingTable(db)) {
-    return false
+export type JournalWaitingCardsCoverage =
+  | { kind: 'full' }
+  | { kind: 'prefix'; position: number; messageId: string }
+  | { kind: 'none' }
+
+export function journalWaitingCardsCoverage(
+  db: Database.Database,
+  sessionId: string,
+  epoch: string
+): JournalWaitingCardsCoverage {
+  if (hasJournalWaitingIndex(db)) {
+    return { kind: 'full' }
   }
-  return (
-    db
-      .prepare(
-        `SELECT 1 FROM journal_waiting_cards_backfill WHERE session_id IN ('',?) AND done=1 LIMIT 1`
-      )
-      .get(sessionId) !== undefined
-  )
+  if (!hasJournalWaitingTable(db)) {
+    return { kind: 'none' }
+  }
+  const rows = db
+    .prepare(
+      `SELECT session_id,done,epoch,position,message_id
+       FROM journal_waiting_cards_backfill WHERE session_id IN ('',?)`
+    )
+    .all(sessionId)
+  let prefix: { position: number; messageId: string } | null = null
+  for (const row of rows) {
+    const id = String(row.session_id)
+    const done = Number(row.done) === 1
+    if ((id === '' && done) || (id === sessionId && String(row.epoch ?? '') === epoch && done)) {
+      return { kind: 'full' }
+    }
+    if (
+      id === sessionId &&
+      String(row.epoch ?? '') === epoch &&
+      row.position !== null &&
+      row.position !== undefined &&
+      typeof row.message_id === 'string'
+    ) {
+      prefix = { position: Number(row.position), messageId: row.message_id }
+    }
+  }
+  return prefix ? { kind: 'prefix', ...prefix } : { kind: 'none' }
 }
 
-/** Migrate one chat's waiting cards in bounded 256-row pages over journal_queue_order, never blocking startup. */
+export function journalWaitingCardsReady(
+  db: Database.Database,
+  sessionId: string,
+  epoch: string
+): boolean {
+  return journalWaitingCardsCoverage(db, sessionId, epoch).kind === 'full'
+}
+
+/** Migrate one chat's live-epoch waiting cards in bounded 256-row pages over journal_queue_order, never blocking startup. */
 export function backfillJournalWaitingCards(
   db: Database.Database,
   sessionId: string
 ): { kind: 'waiting-cards-page'; more: boolean } {
   const kind = 'waiting-cards-page'
-  if (
-    hasJournalWaitingIndex(db) ||
-    journalWaitingCardsReady(db, sessionId) ||
-    !db.prepare('SELECT 1 FROM journal_chat_state WHERE session_id=?').get(sessionId)
-  ) {
+  if (hasJournalWaitingIndex(db) || !hasJournalWaitingTable(db)) {
     return { kind, more: false }
   }
-  const cursor = db
-    .prepare(
-      'SELECT epoch,position,message_id FROM journal_waiting_cards_backfill WHERE session_id=?'
-    )
+  const head = db
+    .prepare('SELECT epoch FROM journal_chat_state WHERE session_id=? AND epoch IS NOT NULL')
     .get(sessionId)
-  const hasCursor = cursor?.epoch !== null && cursor?.epoch !== undefined
-  const after = hasCursor ? [cursor.epoch, cursor.position, cursor.message_id] : []
+  if (!head) {
+    return { kind, more: false }
+  }
+  const epoch = String(head.epoch)
+  const coverage = journalWaitingCardsCoverage(db, sessionId, epoch)
+  if (coverage.kind === 'full') {
+    return { kind, more: false }
+  }
+  const after = coverage.kind === 'prefix' ? [coverage.position, coverage.messageId] : []
   const rows = db
-    .prepare(`SELECT epoch,position,message_id,state FROM journal_queue_cards INDEXED BY journal_queue_order
-      WHERE session_id=? AND state IN ('waiting','returned')
-        ${hasCursor ? 'AND (epoch,position,message_id)>(?,?,?)' : ''}
-      ORDER BY epoch,position,message_id LIMIT ?`)
-    .all(sessionId, ...after, PAGE)
+    .prepare(`SELECT position,message_id,state FROM journal_queue_cards INDEXED BY journal_queue_order
+      WHERE session_id=? AND epoch=? AND state IN ('waiting','returned')
+        ${coverage.kind === 'prefix' ? 'AND (position,message_id)>(?,?)' : ''}
+      ORDER BY position,message_id LIMIT ?`)
+    .all(sessionId, epoch, ...after, PAGE)
   const insert = db.prepare(
     `INSERT OR IGNORE INTO journal_waiting_cards(session_id,epoch,position,message_id) VALUES(?,?,?,?)`
   )
   for (const row of rows) {
     if (row.state === 'waiting') {
-      insert.run(sessionId, row.epoch, row.position, row.message_id)
+      insert.run(sessionId, epoch, row.position, row.message_id)
     }
   }
   const last = rows.at(-1)
   const more = rows.length === PAGE
-  const through = last ? [last.epoch, last.position, last.message_id] : after
+  const throughPos = last ? Number(last.position) : (after[0] ?? null)
+  const throughId = last ? String(last.message_id) : (after[1] ?? null)
   db.prepare(`INSERT INTO journal_waiting_cards_backfill(session_id,done,epoch,position,message_id) VALUES(?,?,?,?,?)
     ON CONFLICT(session_id) DO UPDATE SET done=excluded.done,
       epoch=excluded.epoch,position=excluded.position,message_id=excluded.message_id`).run(
     sessionId,
     Number(!more),
-    through[0] ?? null,
-    through[1] ?? null,
-    through[2] ?? null
+    epoch,
+    throughPos,
+    throughId
   )
   return { kind, more }
 }

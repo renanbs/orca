@@ -19,7 +19,7 @@ import {
 } from './journal-domain-queue-rows'
 import {
   hasJournalWaitingIndex,
-  journalWaitingCardsReady
+  journalWaitingCardsCoverage
 } from './database/journal-waiting-cards-index'
 import { agentSessionSendBodyFingerprint } from '../../../shared/agent-session/requests/structured-agent-session-send-mutation'
 import { readJournalDomainQueueFailure } from './journal-domain-queue-failures'
@@ -54,6 +54,8 @@ type JournalDomainQueueSelection = {
   knownNonUsageLimitTurnItemId?: string
   /** Skip returned cards via journal_queue_waiting when the caller checks live edit holds separately. */
   waitingOnly?: boolean
+  /** Upper bound when scanning a partially backfilled upgraded-v2 journal_waiting_cards prefix. */
+  throughCursor?: { position: number; messageId: string }
 }
 
 export type JournalDomainQueuePick =
@@ -95,11 +97,12 @@ export function nextJournalDomainQueueCard(
 ): JournalDomainQueuePick | JournalDomainQueueSummaryPick {
   const { steer, automatic } = selection
   const pageLimit = 64
+  const useWaitingIndex = Boolean(selection.waitingOnly) && hasJournalWaitingIndex(db)
   const useWaitingTable =
     Boolean(selection.waitingOnly) &&
-    !hasJournalWaitingIndex(db) &&
-    journalWaitingCardsReady(db, target.sessionId)
-  const useWaitingIndex = Boolean(selection.waitingOnly) && hasJournalWaitingIndex(db)
+    !useWaitingIndex &&
+    (selection.throughCursor !== undefined ||
+      journalWaitingCardsCoverage(db, target.sessionId, target.epoch).kind !== 'none')
   const fromClause = useWaitingTable
     ? `FROM journal_waiting_cards AS w
       JOIN journal_queue_cards AS card
@@ -122,10 +125,12 @@ export function nextJournalDomainQueueCard(
     // Probe 1 waiting card first so early-exit vetoes read 1 row; expand to 64 on held prefixes.
     const batchLimit = selection.waitingOnly && page === 0 ? 1 : pageLimit
     page += 1
+    const through = useWaitingTable ? selection.throughCursor : undefined
     const querySql = useWaitingTable
       ? `${selectCardSql}
       WHERE w.session_id=? AND w.epoch=?
         ${after ? 'AND (w.position,w.message_id)>(?,?)' : ''}
+        ${through ? 'AND (w.position,w.message_id)<=(?,?)' : ''}
         AND card.state='waiting'
       ORDER BY w.position,w.message_id LIMIT ${batchLimit}`
       : `${selectCardSql}
@@ -139,7 +144,8 @@ export function nextJournalDomainQueueCard(
         selection.now,
         target.sessionId,
         target.epoch,
-        ...(after ? [after.position, after.messageId] : [])
+        ...(after ? [after.position, after.messageId] : []),
+        ...(through ? [through.position, through.messageId] : [])
       )
     if (rows.length === 0) {
       return { kind: 'selected', card: null }

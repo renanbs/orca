@@ -82,5 +82,9 @@ export async function completeJournalPromptEligibility(
       return
     }
     await setImmediate(undefined, { signal })
+    // Return after one waiting-cards page so the reader can stop early once a deciding head card is covered.
+    if (kind === 'waiting-cards-page') {
+      return
+    }
   }
 }

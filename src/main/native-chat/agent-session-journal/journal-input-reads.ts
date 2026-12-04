@@ -1,3 +1,4 @@
+import type { AgentJournalCursor } from '../../../shared/agent-session/journal/agent-session-journal-identity'
 import type {
   AgentJournalSubmission,
   AgentJournalTurnLifecycle
@@ -18,7 +19,13 @@ export type JournalInputSingleRead =
   | { kind: 'pending-submissions' }
   | { kind: 'has-pending-submission' }
   | { kind: 'user-stop-unresumed' }
-  | { kind: 'failed-turn-live'; turnItemId: string; ensureWaitingCards?: true }
+  | {
+      kind: 'failed-turn-live'
+      turnItemId: string
+      ensureWaitingCards?: true
+      now?: number
+      reopenFloor?: AgentJournalCursor | null
+    }
   | { kind: 'accepted-submissions' }
   | { kind: 'capture-keys'; present: readonly string[] }
   | { kind: 'unsettled-submissions' }
