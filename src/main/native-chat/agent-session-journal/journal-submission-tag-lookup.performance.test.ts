@@ -665,7 +665,7 @@ it('reads userStopInForce without scanning failed-turn journal_items on fresh an
     )
     clearTable('journal_edit_leases')
 
-    // 64 held waiting cards + 1 eligible card behind 2,000 returned cards takes 2 batched statements (1 + 64) with zero payload_json projection.
+    // 64 held waiting cards + 1 eligible card behind 2,000 returned cards jumps straight to card 65 in 1 LIMIT 1 statement (0 held rows scanned).
     for (let i = 131; i <= 2001; i++) {
       if (i !== 1001) {
         insertCard.run(SESSION, EPOCH, i === 1002 ? 'ret-after' : `ret-${i}`, i, 'NOT_VALID_JSON')
@@ -694,18 +694,43 @@ it('reads userStopInForce without scanning failed-turn journal_items on fresh an
     ).toMatchObject(refused('claimConflicted'))
     expect(preparedSql.filter((sql) => sql.includes('COUNT(*)'))).toEqual([])
     const waitingQueries = preparedSql.filter((sql) => sql.includes("AND card.state='waiting'"))
-    expect(waitingQueries).toHaveLength(2)
-    expect(waitingQueries.every((sql) => sql.includes('AS meta_json'))).toBe(true)
+    expect(waitingQueries).toHaveLength(1)
+    expect(waitingQueries[0]).toContain('AS meta_json')
     expect(waitingQueries[0]).toContain('LIMIT 1')
     expect(explain(waitingQueries[0]!, 1_700_000_000_000, SESSION, EPOCH)).toContain(
-      upgradedV2 ? 'SEARCH w USING PRIMARY KEY' : 'USING INDEX journal_queue_waiting'
+      'SEARCH w USING PRIMARY KEY'
     )
     clearTable('journal_edit_leases')
     preparedSql.length = 0
     expect(
       admitTagged('1700000003007-0123456789abcdef0123456789abcdef', false).value
     ).toMatchObject(refused('continuationSuperseded'))
-    expect(preparedSql.filter((sql) => sql.includes("AND card.state='waiting'"))).toHaveLength(2)
+    expect(preparedSql.filter((sql) => sql.includes("AND card.state='waiting'"))).toHaveLength(1)
+
+    // 1,000 all-held waiting cards with 32 KiB payloads: writer admission queries w.held=0 once and reads 0 rows (never scans held payloads).
+    const bigHeldPayload = JSON.stringify({
+      ...JSON.parse(cardPayload),
+      holdReason: 'user',
+      body: { kind: 'message', role: 'user', blocks: [{ type: 'text', text: 'h'.repeat(32_768) }] }
+    })
+    clearTable('journal_queue_cards')
+    database.exec('BEGIN')
+    for (let i = 1; i <= 1_000; i++) {
+      insertTailWait.run(SESSION, EPOCH, `held-big-${i}`, i, bigHeldPayload)
+    }
+    database.exec('COMMIT')
+    invalidateJournalDomainQueue(database, target)
+    preparedSql.length = 0
+    expect(
+      admitTagged('1700000003008-0123456789abcdef0123456789abcdef', false).value
+    ).toMatchObject({ kind: 'admitted' })
+    const heldVetoQueries = preparedSql.filter((sql) => sql.includes("AND card.state='waiting'"))
+    expect(heldVetoQueries).toHaveLength(1)
+    expect(realPrepare(heldVetoQueries[0]!).all(1_700_000_000_000, SESSION, EPOCH)).toEqual([])
+    clearTable('journal_submission_tags')
+    realPrepare(
+      "DELETE FROM journal_submission_attempts WHERE message_id LIKE '1700000003008-%'"
+    ).run()
 
     // Failed-turn invalidation + first-card veto at 100 and 1,000 waiting+returned cards: 1 LIMIT 1 statement, 1 row, <4 KiB, 0 rebuild scans.
     const bigPayload = JSON.stringify({

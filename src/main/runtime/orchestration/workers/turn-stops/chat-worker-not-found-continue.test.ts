@@ -729,7 +729,11 @@ describe('supervised Antigravity NOT_FOUND (code 404) one-shot auto-continue', (
     await h.enqueueQueuedCoordinatorMail('stale coordinator mail')
     const failed = await h.appendFailedTurnFromNotice('turn-1', ANTIGRAVITY_NOT_FOUND_WARNING)
     const realSend = h.host.send.bind(h.host)
-    h.host.send = (caller, params) => ((returnStale = true), realSend(caller, params))
+    h.host.send = (caller, params) =>
+      realSend(caller, {
+        ...params,
+        admitting: () => (params.admitting?.(), (returnStale = true), undefined)
+      })
     await escalateChatWorkerError(failed.failure, h.deps)
     expect(await h.hostContinuations()).toHaveLength(0)
     expect(h.coordinatorMail().map((m) => m.type)).toEqual(['escalation'])
@@ -784,21 +788,17 @@ describe('supervised Antigravity NOT_FOUND (code 404) one-shot auto-continue', (
     const h = await createSupervisedHarness()
     const failed = await h.appendFailedTurnFromNotice('turn-1', ANTIGRAVITY_NOT_FOUND_WARNING)
     const realReadReceipt = h.store.readCommandReceipt.bind(h.store)
-    const { promise: inReceipt, resolve: markInReceipt } = Promise.withResolvers<void>()
-    const { promise: releaseReceipt, resolve: unblockReceipt } = Promise.withResolvers<void>()
-    let paused = false
-    h.store.readCommandReceipt = async (...args) => {
-      if (!paused) {
-        paused = true
-        markInReceipt()
-        await releaseReceipt
-      }
+    const inReceipt = Promise.withResolvers<void>()
+    const releaseReceipt = Promise.withResolvers<void>()
+    vi.spyOn(h.store, 'readCommandReceipt').mockImplementationOnce(async (...args) => {
+      inReceipt.resolve()
+      await releaseReceipt.promise
       return realReadReceipt(...args)
-    }
+    })
     const escalation = escalateChatWorkerError(failed.failure, h.deps)
-    await inReceipt
+    await inReceipt.promise
     const stopped = h.rig.stop()
-    unblockReceipt()
+    releaseReceipt.resolve()
     await escalation
     expect(await stopped).toMatchObject({ ok: true })
     expect(await h.hostContinuations()).toHaveLength(0)
@@ -811,8 +811,8 @@ describe('supervised Antigravity NOT_FOUND (code 404) one-shot auto-continue', (
     h.journal.write = (operation, prepare) =>
       realWrite(operation, async (ctx) => {
         const prep = (await prepare?.(ctx)) ?? {}
-        if (operation.kind === 'send-admission' && prep.receipt?.stage) {
-          const origStage = prep.receipt.stage
+        const origStage = operation.kind === 'send-admission' ? prep.receipt?.stage : undefined
+        if (origStage && prep.receipt) {
           prep.receipt = {
             ...prep.receipt,
             stage: async (stageCtx) => {
@@ -875,14 +875,14 @@ describe('supervised Antigravity NOT_FOUND (code 404) one-shot auto-continue', (
 
   it('does not escalate an exhausted-budget 404 when the chat is closed or Chat-Stopped', async () => {
     const h = await createSupervisedHarness()
-    const first = await h.appendFailedTurnFromNotice('turn-1', ANTIGRAVITY_NOT_FOUND_WARNING)
-    await escalateChatWorkerError(first.failure, h.deps)
-    const second = await h.appendFailedTurnFromNotice('turn-2', ANTIGRAVITY_NOT_FOUND_WARNING)
+    const f1 = await h.appendFailedTurnFromNotice('turn-1', ANTIGRAVITY_NOT_FOUND_WARNING)
+    await escalateChatWorkerError(f1.failure, h.deps)
+    const f2 = await h.appendFailedTurnFromNotice('turn-2', ANTIGRAVITY_NOT_FOUND_WARNING)
     await h.store.setSessionTabVisibility(WORKER, false)
-    await escalateChatWorkerError(second.failure, h.deps)
+    await escalateChatWorkerError(f2.failure, h.deps)
     await h.store.setSessionTabVisibility(WORKER, true)
     expect(await h.rig.stop()).toMatchObject({ ok: true })
-    await escalateChatWorkerError(second.failure, h.deps)
+    await escalateChatWorkerError(f2.failure, h.deps)
     expect(h.coordinatorMail().map((m) => m.type)).toEqual(['status'])
     const h2 = await createSupervisedHarness()
     const t1 = await h2.appendFailedTurnFromNotice('turn-1', ANTIGRAVITY_NOT_FOUND_WARNING)

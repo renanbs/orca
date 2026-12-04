@@ -47,9 +47,7 @@ CREATE INDEX IF NOT EXISTS journal_items_root_turn_position
 CREATE INDEX IF NOT EXISTS journal_items_outline_source
   ON journal_items(session_id, epoch, sequence, sequence_index, ordinal) WHERE ${OUTLINE_SOURCE_ROW_SQL};
 CREATE INDEX IF NOT EXISTS journal_items_opener_sequence
-  ON journal_items(session_id, epoch, opener_item_id, sequence) WHERE ${OPENER_TURN_ROW_SQL};
-CREATE INDEX IF NOT EXISTS journal_queue_waiting
-  ON journal_queue_cards(session_id, epoch, position, message_id) WHERE state='waiting';`
+  ON journal_items(session_id, epoch, opener_item_id, sequence) WHERE ${OPENER_TURN_ROW_SQL};`
 
 // Same terms: deleting a chat finds its one tab without scanning every tab.
 const AGENT_SESSION_TAB_LOOKUP_INDEX = `

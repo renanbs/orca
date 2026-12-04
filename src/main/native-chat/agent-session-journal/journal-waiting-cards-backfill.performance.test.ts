@@ -1,5 +1,5 @@
-// Perf contract guarding PR #53787: upgraded v2 journal_waiting_cards bounded prefix backfill and linear O(N) reader visits.
-import { expect, it } from 'vitest'
+// Perf contract guarding PR #53787: journal_waiting_cards O(1) held/failed-pause skips, bounded prefix backfill, and linear O(N) fallback.
+import { expect, it, vi } from 'vitest'
 import Database from '../../sqlite/sync-database'
 import { migrateJournalDomainSchema } from './database/journal-domain-migrations'
 import { JOURNAL_DOMAIN_SCHEMA_001 } from './database/journal-domain-schema-001'
@@ -7,6 +7,7 @@ import {
   backfillJournalWaitingCards,
   journalWaitingCardsReady
 } from './database/journal-waiting-cards-index'
+import { nextJournalDomainQueueCard } from './journal-domain-submission-consume'
 import { readJournalSqlInput } from './journal-sql-input-reads'
 import { createJournalBackfillRunner, requestJournalSqlPoint } from './journal-sql-point-request'
 import { JournalSqlScope } from './journal-sql-scope'
@@ -34,10 +35,18 @@ const MAIL_PAYLOAD = JSON.stringify({
 
 const HELD_PAYLOAD = JSON.stringify({
   messageId: 'held',
-  body: { kind: 'message', role: 'user', blocks: [{ type: 'text', text: 'held' }] },
+  body: { kind: 'message', role: 'user', blocks: [{ type: 'text', text: 'h'.repeat(32_768) }] },
   queuedAt: { epoch: EPOCH, sequence: 1 },
   deliveryMode: 'queue',
   holdReason: 'user'
+})
+
+const PAUSED_PERSON_PAYLOAD = JSON.stringify({
+  messageId: 'paused',
+  body: { kind: 'message', role: 'user', blocks: [{ type: 'text', text: 'p'.repeat(32_768) }] },
+  queuedAt: { epoch: EPOCH, sequence: 1 },
+  deliveryMode: 'queue',
+  holdReason: null
 })
 
 function openPreV2QueueDb(seed: (insert: Database.Statement) => void): Database.Database {
@@ -49,9 +58,9 @@ function openPreV2QueueDb(seed: (insert: Database.Statement) => void): Database.
        VALUES('${SESSION}','ws-1','${EPOCH}',10);
      INSERT INTO journal_items(
        session_id,epoch,item_id,ordinal,revision,sequence,sequence_index,owner_fence,
-       hidden,root,kind,turn_marker,turn_id,turn_item_id,payload_json
+       hidden,root,kind,turn_marker,turn_id,turn_item_id,queue_failed_at,payload_json
      ) VALUES(
-       '${SESSION}','${EPOCH}','turn-failed',0,1,1,0,1,0,1,'turn',1,'turn-failed','turn-failed',
+       '${SESSION}','${EPOCH}','turn-failed',0,1,1,0,1,0,1,'turn',1,'turn-failed','turn-failed',1,
        '{"itemId":"turn-failed","kind":"turn","revision":1,"sequence":1,"sequenceIndex":0,"body":{"kind":"turn","turnId":"turn-failed","state":"completed","outcome":"failure","startedAt":1,"completedAt":2}}'
      );`
   )
@@ -66,34 +75,46 @@ function openPreV2QueueDb(seed: (insert: Database.Statement) => void): Database.
   return db
 }
 
-function instrumentWaitingCardVisits(db: Database.Database): () => number {
+function instrumentWaitingCardVisits(db: Database.Database): {
+  visits: () => number
+  reset: () => void
+} {
   let visits = 0
   const wrapped = new WeakSet<Database.Statement>()
   const realPrepare = db.prepare.bind(db)
-  db.prepare = ((sql: string) => {
+  vi.spyOn(db, 'prepare').mockImplementation((sql: string) => {
     const stmt = realPrepare(sql)
     if (!sql.includes('FROM journal_waiting_cards AS w') || wrapped.has(stmt)) {
       return stmt
     }
     wrapped.add(stmt)
     const realAll = stmt.all.bind(stmt)
-    stmt.all = ((...args: Parameters<typeof realAll>) => {
+    vi.spyOn(stmt, 'all').mockImplementation((...args: Parameters<typeof realAll>) => {
       const rows = realAll(...args)
       visits += rows.length
       return rows
-    }) as typeof stmt.all
+    })
     return stmt
-  }) as typeof db.prepare
-  return () => visits
+  })
+  return {
+    visits: () => visits,
+    reset: () => {
+      visits = 0
+    }
+  }
 }
 
-it('keeps deciding head cards at 1 foreground page and no-decision held prefixes linear O(N) at 1,000 and 10,000 cards', async () => {
+it('keeps deciding head cards at 1 foreground page and visits 0 rows on 1,000 and 10,000 held or failed-paused 32 KiB cards', async () => {
   for (const size of [1_000, 10_000]) {
-    for (const heldPrefix of [false, true]) {
+    for (const mode of ['head-mail', 'all-held', 'failed-paused-person'] as const) {
       const db = openPreV2QueueDb((insert) => {
-        if (heldPrefix) {
+        if (mode === 'all-held') {
           for (let i = 1; i <= size; i++) {
             insert.run(SESSION, EPOCH, `held-${i}`, 'waiting', i, HELD_PAYLOAD)
+          }
+        } else if (mode === 'failed-paused-person') {
+          for (let i = 1; i <= size; i++) {
+            insert.run(SESSION, EPOCH, `paused-${i}`, 'waiting', i, PAUSED_PERSON_PAYLOAD)
           }
         } else {
           insert.run(SESSION, EPOCH, 'head-mail', 'waiting', 1, MAIL_PAYLOAD)
@@ -104,7 +125,7 @@ it('keeps deciding head cards at 1 foreground page and no-decision held prefixes
       })
       try {
         expect(journalWaitingCardsReady(db, SESSION, EPOCH)).toBe(false)
-        const visits = instrumentWaitingCardVisits(db)
+        const tracker = instrumentWaitingCardVisits(db)
         const kinds: string[] = []
         const runner = createJournalBackfillRunner(
           () => ({
@@ -150,10 +171,10 @@ it('keeps deciding head cards at 1 foreground page and no-decision held prefixes
           result: { results: [{ answer: true, waitingCardsReady: false }, { answer: false }] }
         })
         expect(kinds).toEqual([])
-        expect(visits()).toBe(0)
+        expect(tracker.visits()).toBe(0)
 
-        // Even on a partially covered queue with a pending submission veto, the initial batch visits 0 cards (and repeating it still visits 0).
-        if (heldPrefix) {
+        // Partially covered queue with pending-submission veto still visits 0 cards across repeated batches.
+        if (mode === 'all-held') {
           backfillJournalWaitingCards(db, SESSION)
           expect(journalWaitingCardsReady(db, SESSION, EPOCH)).toBe(false)
           db.prepare(
@@ -173,7 +194,7 @@ it('keeps deciding head cards at 1 foreground page and no-decision held prefixes
               result: { results: [{ answer: true, waitingCardsReady: false }, { answer: true }] }
             })
           }
-          expect(visits()).toBe(0)
+          expect(tracker.visits()).toBe(0)
           expect(kinds).toEqual([])
           db.prepare("DELETE FROM journal_submission_attempts WHERE message_id='pend-veto'").run()
         }
@@ -187,14 +208,9 @@ it('keeps deciding head cards at 1 foreground page and no-decision held prefixes
           })
         ).toMatchObject({ result: { answer: true, waitingCardsReady: true } })
 
-        if (heldPrefix) {
-          // Incremental afterCursor visits each prefix page once: 768 at 1,000 and 9,984 at 10,000 (never O(N^2) re-scans).
-          expect(visits()).toBe(Math.floor((size - 1) / 256) * 256)
-          expect(journalWaitingCardsReady(db, SESSION, EPOCH)).toBe(true)
-        } else {
-          // Constant 1 foreground page and 1 card visited at both 1,000 and 10,000 trailing returned cards.
+        if (mode === 'head-mail') {
           expect(kinds).toEqual(['waiting-cards-page'])
-          expect(visits()).toBe(1)
+          expect(tracker.visits()).toBe(1)
           if (size === 1_000) {
             db.prepare('DELETE FROM journal_chat_state WHERE session_id=?').run(SESSION)
             expect(backfillJournalWaitingCards(db, SESSION).more).toBe(false)
@@ -204,6 +220,26 @@ it('keeps deciding head cards at 1 foreground page and no-decision held prefixes
                 .get(SESSION)
             ).toBeUndefined()
           }
+        } else {
+          // Both all-held (w.held=0) and failed-paused non-mail (w.held=0 AND w.mail=1) visit 0 rows on reader AND writer!
+          expect(tracker.visits()).toBe(0)
+          expect(journalWaitingCardsReady(db, SESSION, EPOCH)).toBe(true)
+          tracker.reset()
+          expect(
+            nextJournalDomainQueueCard(
+              db,
+              { sessionId: SESSION, epoch: EPOCH },
+              {
+                reopenFloor: null,
+                now: NOW,
+                automatic: false,
+                steer: false,
+                waitingOnly: true,
+                knownNonUsageLimitTurnItemId: 'turn-failed'
+              }
+            )
+          ).toEqual({ kind: 'selected', card: null })
+          expect(tracker.visits()).toBe(0)
         }
       } finally {
         db.close()

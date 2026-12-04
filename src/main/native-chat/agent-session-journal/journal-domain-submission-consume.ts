@@ -17,10 +17,7 @@ import {
   readJournalDomainQueueRow,
   type JournalDomainQueueRow
 } from './journal-domain-queue-rows'
-import {
-  hasJournalWaitingIndex,
-  journalWaitingCardsCoverage
-} from './database/journal-waiting-cards-index'
+import { journalWaitingCardsCoverage } from './database/journal-waiting-cards-index'
 import { agentSessionSendBodyFingerprint } from '../../../shared/agent-session/requests/structured-agent-session-send-mutation'
 import { readJournalDomainQueueFailure } from './journal-domain-queue-failures'
 import { readJournalDomainQueuePauseContext } from './journal-domain-queue-pauses'
@@ -98,39 +95,64 @@ export function nextJournalDomainQueueCard(
   pauseHead?: SqliteRow
 ): JournalDomainQueuePick | JournalDomainQueueSummaryPick {
   const { steer, automatic } = selection
-  const pageLimit = 64
-  const useWaitingIndex = Boolean(selection.waitingOnly) && hasJournalWaitingIndex(db)
   const useWaitingTable =
     Boolean(selection.waitingOnly) &&
-    !useWaitingIndex &&
     (selection.throughCursor !== undefined ||
       journalWaitingCardsCoverage(db, target.sessionId, target.epoch).kind !== 'none')
-  const fromClause = useWaitingTable
-    ? `FROM journal_waiting_cards AS w
-      JOIN journal_queue_cards AS card
-        ON card.session_id=w.session_id AND card.epoch=w.epoch AND card.message_id=w.message_id`
-    : useWaitingIndex
-      ? 'FROM journal_queue_cards AS card INDEXED BY journal_queue_waiting'
-      : 'FROM journal_queue_cards AS card'
-  const selectCardSql = journalDomainQueueSelectSql(
-    Boolean(selection.waitingOnly),
-    Boolean(pauseHead),
-    fromClause
-  )
   let after: { position: number; messageId: string } | undefined = selection.afterCursor
   let page = 0
   let pastUnavailableMail = false
   let sawEditHeld = false
   let cachedFailure: { failedAt: number; turnItemId: string | null } | undefined
   let cachedUsageLimit: { turnItemId: string; value: boolean } | undefined
+  const resolveCachedUsageLimit = (turnItemId: string): boolean => {
+    if (turnItemId === selection.knownNonUsageLimitTurnItemId) {
+      return false
+    }
+    if (cachedUsageLimit?.turnItemId !== turnItemId) {
+      const ctx = new JournalSqlStatusContext(
+        new JournalSqlScope(db, target.sessionId, target.epoch)
+      )
+      cachedUsageLimit = {
+        turnItemId,
+        value: readJournalSqlTurnUsageLimit(ctx, turnItemId) !== null
+      }
+    }
+    return cachedUsageLimit.value
+  }
+  let onlyMailRows = false
+  if (useWaitingTable && (cachedFailure = readJournalDomainQueueFailure(db, target)).failedAt > 0) {
+    const failedPause = readJournalDomainQueuePauseContext(db, target, selection.reopenFloor, [], {
+      ...(pauseHead ? { head: pauseHead } : {}),
+      clearMembers: new Set(),
+      failure: cachedFailure,
+      resolveUsageLimit: resolveCachedUsageLimit
+    }).pauses.find((pause) => pause.reason === 'failed')
+    if (failedPause) {
+      if (!failedPause.mailRuns) {
+        return { kind: 'selected', card: null }
+      }
+      onlyMailRows = true
+    }
+  }
+  const fromClause = useWaitingTable
+    ? `FROM journal_waiting_cards AS w${onlyMailRows ? ' INDEXED BY journal_waiting_cards_mail' : ''}
+      JOIN journal_queue_cards AS card
+        ON card.session_id=w.session_id AND card.epoch=w.epoch AND card.message_id=w.message_id`
+    : 'FROM journal_queue_cards AS card'
+  const selectCardSql = journalDomainQueueSelectSql(
+    Boolean(selection.waitingOnly),
+    Boolean(pauseHead),
+    fromClause
+  )
   for (;;) {
     // Probe 1 waiting card first so early-exit vetoes read 1 row; expand to 64 on held prefixes.
-    const batchLimit = selection.waitingOnly && page === 0 && !selection.afterCursor ? 1 : pageLimit
+    const batchLimit = selection.waitingOnly && page === 0 && !selection.afterCursor ? 1 : 64
     page += 1
     const through = useWaitingTable ? selection.throughCursor : undefined
     const querySql = useWaitingTable
       ? `${selectCardSql}
-      WHERE w.session_id=? AND w.epoch=?
+      WHERE w.session_id=? AND w.epoch=? AND w.held=0${onlyMailRows ? ' AND w.mail=1' : ''}
         ${after ? 'AND (w.position,w.message_id)>(?,?)' : ''}
         ${through ? 'AND (w.position,w.message_id)<=(?,?)' : ''}
         AND card.state='waiting'
@@ -151,22 +173,6 @@ export function nextJournalDomainQueueCard(
       )
     if (rows.length === 0) {
       return { kind: 'selected', card: null }
-    }
-    const resolveCachedUsageLimit = (turnItemId: string): boolean => {
-      if (turnItemId === selection.knownNonUsageLimitTurnItemId) {
-        return false
-      }
-      if (cachedUsageLimit?.turnItemId !== turnItemId) {
-        cachedUsageLimit = {
-          turnItemId,
-          value:
-            readJournalSqlTurnUsageLimit(
-              new JournalSqlStatusContext(new JournalSqlScope(db, target.sessionId, target.epoch)),
-              turnItemId
-            ) !== null
-        }
-      }
-      return cachedUsageLimit.value
     }
     let context: QueuePauseContext | undefined
     let contextHasUsageLimit = false
