@@ -2,9 +2,13 @@ import type { AgentSessionDispatchOutcome } from '../providers/structured-agent-
 import type { AgentJournalMessageItem } from '../../../../shared/agent-session/journal/agent-session-journal-types'
 import type { AgentChatPermissionChoice } from '../../../../shared/agent-launch/permissions/agent-chat-permission-mode'
 
-/** Why an unwritten input needs a new child: its permission mode, or tools changed since launch. */
-/** `replaced`: the agent ended under this message, which a fresh agent takes as is. */
-export type StructuredAgentSessionAcquireReason = 'permission' | 'auto' | 'tools' | 'replaced'
+/** Why an unwritten input needs a new child: its permission mode, tools, account, or replacement. */
+export type StructuredAgentSessionAcquireReason =
+  | 'permission'
+  | 'auto'
+  | 'tools'
+  | 'replaced'
+  | 'account'
 
 export type StructuredAgentSessionInputAdmission =
   | { kind: 'prepare' }
@@ -35,6 +39,7 @@ export type StructuredAgentSessionContinueInput = (
   reason?: StructuredAgentSessionAcquireReason
 ) => Promise<
   | { kind: 'ready'; isCurrent: () => boolean }
+  | { kind: 'hold' }
   | { kind: 'failed'; fence: number; outcome: AgentSessionDispatchOutcome }
 >
 
@@ -42,7 +47,8 @@ export type StructuredAgentSessionContinueInput = (
 export class StructuredAgentSessionInputNotAdmitted extends Error {
   constructor(
     readonly outcome?: Extract<AgentSessionDispatchOutcome, { state: 'rejected' }>,
-    readonly reason: StructuredAgentSessionAcquireReason = 'auto'
+    readonly reason: StructuredAgentSessionAcquireReason = 'auto',
+    readonly holdForAccountMove = false
   ) {
     super('input was not admitted')
   }

@@ -35,6 +35,8 @@ type JournalDomainQueueSelection = {
   mailOnly?: boolean
   /** False keeps mail out of a running turn, as for a person's card queued without steering. */
   mailJoinsTurn?: boolean
+  /** Outgoing account still owes work: skip fresh cards while letting orchestration mail proceed. */
+  skipFreshCards?: true
 }
 
 export type JournalDomainQueuePick =
@@ -93,7 +95,7 @@ export function nextJournalDomainQueueCard(
         : undefined
     )
     for (const row of rows) {
-      if (automatic && row.edit_held) {
+      if (automatic && row.edit_held && !selection.skipFreshCards) {
         return { kind: 'selected', card: null }
       }
       const { card } = readJournalDomainQueueRow(target.sessionId, row)
@@ -106,6 +108,12 @@ export function nextJournalDomainQueueCard(
         continue
       }
       const mail = orchestrationMailNotice(card.body.from)
+      if (selection.skipFreshCards && !mail) {
+        continue
+      }
+      if (automatic && row.edit_held) {
+        return { kind: 'selected', card: null }
+      }
       const joins = card.deliveryMode === 'steer' || (mail && selection.mailJoinsTurn !== false)
       if (steer && (card.body.command || !joins)) {
         continue

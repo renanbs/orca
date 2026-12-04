@@ -13,6 +13,7 @@ import type { StructuredAgentSessionMutationContext } from '../operations/struct
 import { journalRowReceiptResult } from '../operations/structured-agent-session-mutation-plans'
 import { mutateQueued } from './structured-agent-session-queued-mutations'
 import { isAgentSessionProviderSwitchReleased } from '../../../../shared/agent-session/lifecycle/provider-switch/agent-session-provider-switch-release'
+import { accountAdmissionFor } from './structured-agent-session-account-admission'
 
 function invalid(message: string) {
   return {
@@ -44,10 +45,14 @@ export function sendAllQueuedStructuredAgentMessages(
       if (!context.sessions.get(ctx.sessionId)?.child && (await keptAgentPending(ctx.sessionId))) {
         return invalid('Wait for the agent to finish before sending the queue.')
       }
+      if (await accountAdmissionFor(context.sessions)?.mustWait(ctx.sessionId)) {
+        return invalid('Wait for the current account work to finish before sending the queue.')
+      }
+      const fence = context.deps.store.getConversation?.(ctx.sessionId)?.currentFence ?? ctx.fence
       await ctx.journal.appendQueueBatch(
         batch,
         clientMessageId,
-        ctx.fence,
+        fence,
         () =>
           captureHostStructuredAgentSessionWork(
             { store: context.deps.store, sessions: context.sessions },

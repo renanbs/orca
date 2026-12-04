@@ -6,6 +6,7 @@ import type {
 import { structuredAgentSessionConversationFence } from '../host/structured-agent-session-provider-child'
 import { captureHostStructuredAgentSessionWork } from '../observations/structured-agent-session-read-work'
 import { StructuredAgentSessionQueuedMessageDrain } from './structured-agent-session-queued-messages'
+import { accountAdmissionFor } from './structured-agent-session-account-admission'
 import { commitPendingStructuredAgentSessionProviderSwitch } from '../operations/structured-agent-session-provider-switch'
 import { stageQueuedStructuredAgentSessionTarget } from '../operations/structured-agent-session-queued-target-commit'
 import { isAgentSessionProviderSwitchReleased } from '../../../../shared/agent-session/lifecycle/provider-switch/agent-session-provider-switch-release'
@@ -44,12 +45,22 @@ export function wireStructuredAgentSessionQueuedMessages(
       (await providerRelayRunLiveness(record)) !== 'gone'
     )
   }
+  const holdFreshBySession = new Map<string, boolean>()
   const drain = new StructuredAgentSessionQueuedMessageDrain({
     sessions,
     assertQueuedMessageAllowed: (sessionId, messageId) =>
       context().deps.assertQueuedMessageAllowed?.(sessionId, messageId),
     getRecord: (sessionId) => context().deps.store.getRecord(sessionId),
-    serialize: (sessionId, task) => context().serialize(sessionId, task),
+    serialize: (sessionId, task) =>
+      context().serialize(sessionId, async () => {
+        const holdFresh = (await accountAdmissionFor(sessions)?.mustWait(sessionId)) === true
+        holdFreshBySession.set(sessionId, holdFresh)
+        try {
+          return await task()
+        } finally {
+          holdFreshBySession.delete(sessionId)
+        }
+      }),
     conversationFence: (sessionId) =>
       structuredAgentSessionConversationFence(context().deps.store, sessionId),
     wakeDelivery: (sessionId) => context().wakeDelivery(sessionId),
@@ -94,13 +105,13 @@ export function wireStructuredAgentSessionQueuedMessages(
           : {}),
         ...((ctx.deps.isProviderSwitchReleased?.() ?? isAgentSessionProviderSwitchReleased())
           ? { cardPicksApply: true as const }
-          : {})
+          : {}),
+        ...(holdFreshBySession.get(sessionId) ? { holdFreshAccountMove: true as const } : {})
       }
     },
     submissionReceipt: (sessionId) => context().deps.store.submissionReceipt(sessionId),
     queuedAgentMessageOwed: (sessionId, from) =>
       context().deps.queuedAgentMessageOwed?.(sessionId, from) ?? 'owed',
-    onMessageAdmitted: (message) => context().deps.onMessageAdmitted?.(message),
     commitPendingProviderSwitch: (sessionId) =>
       commitPendingStructuredAgentSessionProviderSwitch(context(), sessionId),
     stageTargetSelection: (sessionId, target, clientMessageId, closed) =>

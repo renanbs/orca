@@ -24,6 +24,8 @@ export type JournalAutomaticSelection = {
   ignoreCardOptionsBefore?: AgentSessionJournalPosition
   /** Switching is released, so a card's own pick decides its options; unreleased, picks are ignored. */
   cardPicksApply?: true
+  /** Outgoing account still owes work: skip fresh cards so only mail for the outgoing account runs. */
+  holdFreshAccountMove?: true
 }
 
 /** The queued card a host guard passed; a guarded claim takes only this card. */

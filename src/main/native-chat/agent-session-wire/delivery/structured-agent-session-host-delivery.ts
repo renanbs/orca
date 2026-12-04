@@ -45,6 +45,7 @@ import type { StructuredAgentSessionStopEnding } from '../termination/structured
 import { settleStructuredAgentSessionLeftovers } from '../termination/structured-agent-session-leftover-settlement'
 import { createStructuredAgentSessionRanRecorder } from '../options/structured-agent-session-ran-options'
 import { createHostProviderSwitchHooks } from '../operations/structured-agent-session-provider-switch'
+import { createStructuredAgentSessionAccountAdmission } from './structured-agent-session-account-admission'
 import { createHostDeliveryAfterCommit } from './structured-agent-session-delivery-after-commit'
 
 export type StructuredAgentSessionConversationDelivery = {
@@ -120,14 +121,21 @@ export function createStructuredAgentSessionConversationDelivery(input: {
   const toolsRefreshDue = launchToolsRefreshDue(launchTools, owesWork, (id, outdated, owes) =>
     deps.adapter.keptLaunchOutgrown?.(id, outdated, owes)
   )
+  const stopResting = (sessionId: string, onlyIf?: () => boolean) =>
+    input.stopAgent(sessionId, { cause: 'evict', resting: true, ...(onlyIf ? { onlyIf } : {}) })
+  const outgrown = { deps, sessions, retainedWork, readStopping: input.clientDelivery.readStopping }
   const retireOutgrownChild = createStructuredAgentSessionOutgrownRetirement({
-    deps,
-    sessions,
-    retainedWork,
-    readStopping: input.clientDelivery.readStopping,
-    // Retire at rest; the next start refreshes login and permission mode.
-    stopOutgrownAgent: (sessionId, onlyIf) =>
-      input.stopAgent(sessionId, { cause: 'evict', resting: true, ...(onlyIf ? { onlyIf } : {}) })
+    ...outgrown,
+    stopOutgrownAgent: stopResting
+  })
+  const accountAdmission = createStructuredAgentSessionAccountAdmission({
+    ...outgrown,
+    stopOutgrownAgent: (id, onlyIf) => (
+      deps.store.requireWritableRecord(id),
+      stopResting(id, onlyIf)
+    ),
+    wakeQueuedDrain: input.clientDelivery.publishGenerationEnded,
+    wakeDelivery: (id) => void loop.wake(id)
   })
   const { commitPendingProviderSwitch, clearProviderHandoff } = createHostProviderSwitchHooks({
     ...input,
@@ -276,7 +284,7 @@ export function createStructuredAgentSessionConversationDelivery(input: {
   })
   return {
     loop,
-    closed: (sessionId) => keptOpens.closed(sessionId),
+    closed: (sessionId) => (keptOpens.closed(sessionId), accountAdmission.closed(sessionId)),
     afterCommit,
     afterSettleEdge: (sessionId, journal) => {
       input.clientDelivery.publishStatusAndSettlement(sessionId)
@@ -293,6 +301,7 @@ export function createStructuredAgentSessionConversationDelivery(input: {
       }),
     dispose: () => {
       loop.dispose()
+      accountAdmission.dispose()
       stopResettling()
       keptOpens.dispose()
     },

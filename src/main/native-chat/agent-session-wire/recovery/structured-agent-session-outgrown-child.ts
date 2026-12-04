@@ -28,7 +28,7 @@ type OutgrownChildReading = Pick<
 }
 
 /** Wait for the lead’s wake-up after child completion; unlike idle sweep, immediate restart has no window. */
-function owesWakeUp(
+export function owesWakeUp(
   ended: number | undefined,
   childWork: readonly AgentChildWorkView[] | undefined
 ): boolean {
@@ -69,6 +69,29 @@ function picksNewLaunchModel(
   )
 }
 
+/** Whether a live child (even while starting) launched under another account than selected. */
+export async function childAccountDiffers(
+  child: OutgrownChildReading['child'],
+  current: (() => Promise<AgentSessionAccountHome | null>) | undefined,
+  currentKey: (() => string | null) | undefined,
+  options?: { includeStarting?: boolean; onReadableHome?: () => void }
+): Promise<boolean> {
+  if (!child || (!options?.includeStarting && child.phase === 'starting') || child.close) {
+    return false
+  }
+  if (child.accountHome && current) {
+    const home = await current().catch(() => null)
+    if (home !== null) {
+      options?.onReadableHome?.()
+      if (!agentSessionAccountHomesEqual(home, child.accountHome)) {
+        return true
+      }
+    }
+  }
+  const key = child.accountKey === undefined ? null : (currentKey?.() ?? null)
+  return key !== null && key !== child.accountKey
+}
+
 /** Loop-free while a start launches under the account `current` reads; a read that throws is no
  *  answer, so unreadable account evidence replaces nothing. In one home, the account key a start
  *  would record now tells accounts apart (agy swaps its one login there). */
@@ -77,17 +100,7 @@ async function launchedUnderOtherAccount(
   current: (() => Promise<AgentSessionAccountHome | null>) | undefined,
   currentKey: (() => string | null) | undefined
 ): Promise<boolean> {
-  if (!child || child.phase === 'starting' || child.close) {
-    return false
-  }
-  if (child.accountHome && current) {
-    const home = await current().catch(() => null)
-    if (home !== null && !agentSessionAccountHomesEqual(home, child.accountHome)) {
-      return true
-    }
-  }
-  const key = child.accountKey === undefined ? null : (currentKey?.() ?? null)
-  return key !== null && key !== child.accountKey
+  return childAccountDiffers(child, current, currentKey)
 }
 
 /** The bot's tools changed since this child launched; a start reads them again. */

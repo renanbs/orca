@@ -1,6 +1,8 @@
 // Commit action receipts with effects so lost replies replay without ledger admission.
 // Published cards own rendered text; mutation answers carry none.
 
+import { orchestrationMailNotice } from '../../../../shared/agent-session/journal/agent-session-message-source'
+import { accountAdmissionFor } from './structured-agent-session-account-admission'
 import { contextStructuredAgentSessionCurrentWork } from '../observations/structured-agent-session-current-work'
 import { isSystemMailWithdrawalCaller } from '../../agent-session-journal/writing/mail-withdrawal-receipts'
 import type { AgentJournalSubmission } from '../../../../shared/agent-session/journal/agent-session-journal-types'
@@ -44,22 +46,13 @@ import type {
   TurnOutcome
 } from '../operations/structured-agent-session-turns'
 
-function invalid(message: string): {
-  ok: false
-  refusal: { code: 'agent_session_operation_invalid'; message: string }
-} {
-  return { ok: false, refusal: { code: 'agent_session_operation_invalid', message } }
-}
+const invalid = (message: string) => ({
+  ok: false as const,
+  refusal: { code: 'agent_session_operation_invalid' as const, message }
+})
 
 function queuedReceipt(card: QueuedMessageRow): AgentSessionQueuedSendReceipt {
   return { messageId: card.messageId, position: card.position, state: card.state }
-}
-
-async function submissionFor(
-  ctx: AgentSessionTurnContext,
-  clientMessageId: string
-): Promise<AgentJournalSubmission | undefined> {
-  return ctx.journal.reads.submission(clientMessageId)
 }
 
 function submissionRowReceipt(
@@ -123,15 +116,12 @@ export function sendQueuedStructuredAgentMessage(
         return invalid('Answer the pending request before sending this message.')
       }
       const row = await Promise.resolve(ctx.journal.queuedMessages.get(messageId))
-      if (!row) {
-        return invalid('No queued message by that id.')
-      }
-      if (row.state === 'withdrawn') {
-        return invalid('This queued message was withdrawn.')
+      if (!row || row.state === 'withdrawn') {
+        return invalid(row ? 'This queued message was withdrawn.' : 'No queued message by that id.')
       }
       if (row.state === 'dispatched') {
         const submission =
-          row.consumedAs === null ? undefined : await submissionFor(ctx, row.consumedAs)
+          row.consumedAs === null ? undefined : await ctx.journal.reads.submission(row.consumedAs)
         return submission
           ? { ok: true, value: { clientMessageId: submission.clientMessageId, submission } }
           : invalid('This queued message was already sent.')
@@ -154,6 +144,13 @@ export function sendQueuedStructuredAgentMessage(
           (await ctx.journal.queuedMessages.steerWhenReady(messageId, picksOtherAgent)) ?? row
         return { ok: true, value: { clientMessageId: operationId, queued: queuedReceipt(card) } }
       }
+      if (
+        !row.body.command &&
+        !orchestrationMailNotice(row.body.from) &&
+        (await accountAdmissionFor(context.sessions)?.mustWait(ctx.sessionId))
+      ) {
+        return { ok: true, value: { clientMessageId: operationId, queued: queuedReceipt(row) } }
+      }
       const submissionId = operationId
       const unstaged = picksOtherAgent
         ? await queuedPick.stageQueuedSendPick(context, ctx.sessionId, row, submissionId)
@@ -161,6 +158,7 @@ export function sendQueuedStructuredAgentMessage(
       if (unstaged) {
         return invalid(unstaged)
       }
+      const fence = context.deps.store.getConversation?.(ctx.sessionId)?.currentFence ?? ctx.fence
       try {
         const owed = admitQueuedMessage(context.deps, ctx.sessionId, messageId, row.body)
         const effectiveOptions = queuedPick.queuedSendOptions(context, record, row, picksOtherAgent)
@@ -171,7 +169,7 @@ export function sendQueuedStructuredAgentMessage(
             payloadFingerprint: row.fingerprint,
             body: row.body,
             ...(effectiveOptions ? { options: effectiveOptions } : {}),
-            fence: ctx.fence,
+            fence,
             handoverRecorded: true
           },
           { messageId, expect: row.state, ...(owed && { owed }) },
@@ -268,11 +266,8 @@ export function deleteQueuedStructuredAgentMessage(
       if (!row) {
         return { ok: true, value: { deleted: false, messageId, disposition: 'missing' } }
       }
-      if (row.state === 'dispatched') {
-        return { ok: true, value: { deleted: false, messageId, disposition: 'dispatched' } }
-      }
-      if (row.state === 'withdrawn') {
-        return { ok: true, value: { deleted: false, messageId, disposition: 'withdrawn' } }
+      if (row.state === 'dispatched' || row.state === 'withdrawn') {
+        return { ok: true, value: { deleted: false, messageId, disposition: row.state } }
       }
       // Withdrawal commits wake delivery; removing a returned head can unblock later cards.
       const withdrawn = await ctx.journal.queuedMessages.withdraw(

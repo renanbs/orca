@@ -93,7 +93,8 @@ export function selectJournalEligibleQueueCard(
   allowSteer: boolean,
   resolved?: Omit<ReturnType<typeof journalDomainInputEligibility>, 'work'>,
   childAcceptsInput = true,
-  mailJoinsTurn = true
+  mailJoinsTurn = true,
+  skipFreshCards = false
 ): JournalDomainQueuePick & { steer: boolean; command: boolean } {
   const state = resolved ?? journalDomainInputEligibility(scope, authority)
   const none = { kind: 'selected' as const, card: null, steer: false, command: false }
@@ -117,7 +118,8 @@ export function selectJournalEligibleQueueCard(
         automatic: true,
         mail: facts.mail,
         mailOnly,
-        mailJoinsTurn
+        mailJoinsTurn,
+        ...(skipFreshCards ? { skipFreshCards: true as const } : {})
       },
       state.context.inputHead
     ),

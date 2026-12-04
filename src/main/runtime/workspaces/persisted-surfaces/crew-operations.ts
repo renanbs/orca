@@ -7,6 +7,13 @@ import { OrcaRuntimeWithWebhookOperations } from './webhook-operations'
 import type { RuntimeStore } from '../../construction/runtime-store-contract'
 import type { RuntimeClientEvent } from '../../../../shared/remote-runtime/session-graph/runtime-client-events'
 import { getStructuredAgentSessionHost } from '../../../native-chat/agent-session-wire/host/structured-agent-session-registry'
+import { setDefaultAccountMoveWakes } from '../../../native-chat/agent-session-wire/delivery/structured-agent-session-account-wakes'
+import {
+  accountMoveReleases,
+  takeStructuredWorkerDispatchEnds,
+  watchStructuredWorkerDispatchEnds
+} from '../../agent-session/environment/account-move-releases'
+import { structuredWorkerProcessIncarnation } from '../../orchestration/terminal-authority/structured-sessions/structured-worker-incarnation'
 import { watchWorkerDockBackfillHost } from '../../orchestration/dock/worker-dock-delegation-wake'
 import { workerDockSourceSessions } from '../../orchestration/dock/worker-dock-source'
 
@@ -27,6 +34,7 @@ export abstract class OrcaRuntimeWithCrewOperations extends OrcaRuntimeWithWebho
   abstract readonly agentTransitions: Pick<AgentTransitionDetector, 'subscribe'>
 
   private unwatchCrewDb: (() => void) | undefined
+  private watchingStructuredDispatchEnds = false
   // Not a field initializer: a base constructor can bind the database before this class's fields run.
   declare private orchestrationDbChangesSlot: CrewChanges | undefined
   /** The orchestration database's own changes (Runs, Dispatches, mail), without terminal identity's. */
@@ -36,6 +44,22 @@ export abstract class OrcaRuntimeWithCrewOperations extends OrcaRuntimeWithWebho
 
   protected bindCrewChanges(db: OrchestrationDb): void {
     this.unwatchCrewDb?.()
+    if (this.watchingStructuredDispatchEnds) {
+      watchStructuredWorkerDispatchEnds(db)
+    }
+    setDefaultAccountMoveWakes(
+      accountMoveReleases(this.orchestrationDbChanges, () => this.store, {
+        key: structuredWorkerProcessIncarnation,
+        watch: () => {
+          this.watchingStructuredDispatchEnds = true
+          if (this._orchestrationDb) {
+            watchStructuredWorkerDispatchEnds(this._orchestrationDb)
+          }
+        },
+        take: () =>
+          this._orchestrationDb ? takeStructuredWorkerDispatchEnds(this._orchestrationDb) : []
+      })
+    )
     let closed = false
     let queued = false
     const publishSources = () => {
@@ -102,6 +126,7 @@ export abstract class OrcaRuntimeWithCrewOperations extends OrcaRuntimeWithWebho
       unwatchDb()
       unwatchBackfill()
       if (notify) {
+        setDefaultAccountMoveWakes(null)
         // Invalidate any retained CrewReadModel host so it cannot query a closed SQLite handle.
         this.orchestrationDbChanges.notify()
         this.crewChanges.notify()

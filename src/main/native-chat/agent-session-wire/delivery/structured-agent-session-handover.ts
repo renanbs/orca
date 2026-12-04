@@ -109,6 +109,7 @@ export async function beginSubmissionHandover(
   let ownsChild = stillCurrent
   let closing: UnsentSendHold['cause'] | undefined
   let unwritten = false
+  let accountHeld = false
   const release = ctx.deliveryOrder?.activateSend(ctx.sessionId, clientMessageId)
   // Pending rows precede the adapter’s held-send evidence.
   const released = beginStructuredAgentSessionHandover(
@@ -197,6 +198,12 @@ export async function beginSubmissionHandover(
               if (!(error instanceof StructuredAgentSessionInputNotAdmitted)) {
                 throw error
               }
+              if (error.holdForAccountMove) {
+                accountHeld = true
+                unwritten = true
+                outcome = null
+                break
+              }
               if (error.outcome) {
                 unwritten = true
                 outcome = error.outcome
@@ -220,6 +227,12 @@ export async function beginSubmissionHandover(
                 },
                 error.reason
               )
+              if (next.kind === 'hold') {
+                accountHeld = true
+                unwritten = true
+                outcome = null
+                break
+              }
               if (next.kind === 'failed') {
                 unwritten = true
                 ctx.fence = next.fence
@@ -239,10 +252,14 @@ export async function beginSubmissionHandover(
           attempt?.end()
         }
         // Provider proof must precede the host tail that may be closing its child.
-        if (outcome?.state !== 'unknown' && (!unwritten || !closing)) {
+        if (!accountHeld && outcome?.state !== 'unknown' && (!unwritten || !closing)) {
           await resolveHandover(ctx, clientMessageId, outcome)
         }
         await commit(async () => {
+          if (accountHeld) {
+            await ctx.holdForAccountMove?.(clientMessageId, ctx.fence)
+            return
+          }
           if (outcome?.state === 'unknown') {
             await resolveHandover(
               { ...ctx, fence: ctx.record()?.lease.runtimeFence ?? ctx.fence },
@@ -259,6 +276,7 @@ export async function beginSubmissionHandover(
             await ctx.settleEndedInput?.(released)
           }
           if (outcome?.state === 'accepted' || outcome?.state === 'admitted') {
+            ctx.onAdmitted?.(body)
             await ctx.recordRanOptions?.({
               message: submission.options,
               executed: outcome.ranOptions
@@ -271,6 +289,7 @@ export async function beginSubmissionHandover(
           }
         })
       } finally {
+        ctx.onHandoverFinished?.()
         release?.()
         released()
       }

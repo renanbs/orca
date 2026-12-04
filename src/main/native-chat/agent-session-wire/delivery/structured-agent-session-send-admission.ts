@@ -3,7 +3,8 @@ import type { AgentSessionSendResult } from '../../../../shared/agent-session/ag
 import type { StructuredAgentId } from '../../../../shared/agent-session/lifecycle/provider-handles/agent-session-provider-handle'
 import {
   USER_MESSAGE_SOURCE,
-  AGENT_MESSAGE_SOURCE
+  AGENT_MESSAGE_SOURCE,
+  orchestrationMailNotice
 } from '../../../../shared/agent-session/journal/agent-session-message-source'
 import { agentSessionSendBodyFingerprint } from '../../../../shared/agent-session/requests/structured-agent-session-send-mutation'
 import type { StructuredAgentSessionTargetSelection } from '../../../../shared/agent-session/requests/structured-agent-session-send-mutation'
@@ -22,6 +23,7 @@ import {
 import { captureStructuredExecutionOptions } from '../options/structured-agent-session-execution-options'
 import { filterSupportedSwitchOptions } from '../operations/structured-agent-session-provider-handoff'
 import { isAgentSessionProviderSwitchReleased } from '../../../../shared/agent-session/lifecycle/provider-switch/agent-session-provider-switch-release'
+import { accountAdmissionFor } from './structured-agent-session-account-admission'
 
 export type StructuredSendAdmissionParams = {
   envelope: { clientOperationId: string; expectedRuntimeFence?: number | null }
@@ -34,6 +36,7 @@ export type StructuredSendAdmissionParams = {
   targetSelection?: StructuredAgentSessionTargetSelection
   userSend?: true
   personsMessage?: true
+  continuation?: true
   usageLimitContinuationOfTurnItemId?: string
   usageLimitContinuation?: { turnItemId: string; resetsAt: number; resetFromSwitch: true }
   expectedContinuationLaunch?: JournalContinuationLaunch
@@ -130,8 +133,34 @@ export async function admitStructuredAgentSessionSend(
     : params.body.from
       ? AGENT_MESSAGE_SOURCE
       : undefined
+  const isContinuation =
+    params.continuation === true || params.usageLimitContinuationOfTurnItemId !== undefined
+  const isFreshSend =
+    fromPerson &&
+    !isContinuation &&
+    !params.body.command &&
+    !orchestrationMailNotice(params.body.from)
+  const accountAdmission = accountAdmissionFor(context.sessions)
+  const passesAccountMoveCards =
+    params.usageLimitContinuationOfTurnItemId !== undefined &&
+    (await accountAdmission?.mustWait(ctx.sessionId, false)) === true
+  const forceQueue =
+    !passesAccountMoveCards &&
+    isFreshSend &&
+    !queueOnly &&
+    (await accountAdmission?.mustWait(ctx.sessionId)) === true
+  const fence = context.deps.store.getConversation?.(ctx.sessionId)?.currentFence ?? ctx.fence
+  const operationId = params.envelope.clientOperationId
+  const clearContinuation = () => {
+    if (isContinuation && !queueOnly) {
+      accountAdmission?.clearContinuation(ctx.sessionId, operationId)
+    }
+  }
   let refused: { error: unknown } | undefined
   try {
+    if (isContinuation && !queueOnly) {
+      accountAdmission?.markContinuation(ctx.sessionId, operationId)
+    }
     const commit = await ctx.journal.write(
       {
         kind: 'send-admission',
@@ -139,7 +168,7 @@ export async function admitStructuredAgentSessionSend(
           clientMessageId: params.envelope.clientOperationId,
           body: params.body,
           payloadFingerprint: agentSessionSendBodyFingerprint(ctx.sessionId, params.body),
-          fence: ctx.fence,
+          fence,
           handoverRecorded: true,
           origin: params.userSend ? 'client' : 'host',
           ...(params.usageLimitContinuation
@@ -151,11 +180,13 @@ export async function admitStructuredAgentSessionSend(
         },
         fromPerson,
         fromAgent: !fromPerson && params.body.from !== undefined,
-        // Never steer a message meant for a newly selected harness into the old harness's running turn.
+        // Never steer a message meant for a newly selected harness or account into the outgoing turn.
         deliveryMode:
-          pendingSwitch || targetSelection || params.delivery === 'queue-if-active'
+          pendingSwitch || targetSelection || forceQueue || params.delivery === 'queue-if-active'
             ? 'queue'
             : 'steer',
+        ...(forceQueue ? { forceQueue: true } : {}),
+        ...(passesAccountMoveCards ? { passesAccountMoveCards: true } : {}),
         ...(queueOnly ? { queueOnly: true } : {}),
         ...(params.usageLimitContinuationOfTurnItemId !== undefined
           ? { continuationOfTurnItemId: params.usageLimitContinuationOfTurnItemId }
@@ -197,13 +228,23 @@ export async function admitStructuredAgentSessionSend(
       return null
     }
     if (result.kind === 'refused') {
+      clearContinuation()
       return { ok: false as const, refusal: result.refusal }
     }
     if (result.kind !== 'admitted') {
+      clearContinuation()
       throw new Error('send admission left mail custody unanswered')
     }
     return { ok: true as const, value: result.value }
   } catch (error) {
+    if (
+      isContinuation &&
+      !queueOnly &&
+      !(await ctx.journal.reads?.submission(operationId)) &&
+      !(await ctx.journal.queuedMessages?.get(operationId))
+    ) {
+      clearContinuation()
+    }
     if (refused) {
       throw refused.error
     }

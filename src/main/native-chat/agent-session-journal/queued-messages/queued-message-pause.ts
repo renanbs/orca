@@ -214,7 +214,16 @@ function queuedBefore(pause: DerivedQueuePause, card: QueueCard): boolean {
     }
   }
   if (pause.reason === 'failed') {
-    return true
+    if (card.unattended !== false) {
+      return true
+    }
+    const { since } = pause
+    return (
+      since === null ||
+      card.queuedAt === null ||
+      card.queuedAt.epoch !== since.epoch ||
+      card.queuedAt.sequence <= since.sequence
+    )
   }
   if (pause.reason === 'cleared') {
     return pause.messageIds !== undefined

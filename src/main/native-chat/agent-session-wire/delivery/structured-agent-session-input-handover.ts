@@ -1,4 +1,5 @@
 import { createFreshInputAdmission } from './structured-agent-session-fresh-input-admission'
+import { accountAdmissionFor } from './structured-agent-session-account-admission'
 import { StructuredAgentSessionInputNotAdmitted } from './structured-agent-session-input-admission'
 import { waitForPromiseWithSignal } from '../../../../shared/concurrency/abort-signal-reason'
 import type { AgentJournalSubmission } from '../../../../shared/agent-session/journal/agent-session-journal-types'
@@ -40,6 +41,18 @@ export async function beginStructuredAgentSessionInputHandover(
   next: AgentJournalSubmission,
   isDisposed: () => boolean
 ): Promise<StructuredAgentSessionPendingHandover | null> {
+  const admission = accountAdmissionFor(deps.sessions)
+  const handover = admission
+    ? await admission.beginHandover(
+        sessionId,
+        awaitedChild,
+        next,
+        async () => (await deps.currentWork(sessionId))?.activeTurnId() != null
+      )
+    : undefined
+  if (handover === null) {
+    return null
+  }
   let binding = awaitedChild
   let recorder = deps.recordRanOptions?.(sessionId, binding.fence)
   const ownsInput = () => deps.sessions.get(sessionId) === session
@@ -92,7 +105,8 @@ export async function beginStructuredAgentSessionInputHandover(
         next,
         () => binding,
         validate,
-        toolsRefresh
+        toolsRefresh,
+        handover?.onAdmitted
       ),
       continueInput: async (signal, rebind, reason = 'auto') => {
         const failed = (
@@ -114,7 +128,7 @@ export async function beginStructuredAgentSessionInputHandover(
           const mode = await waitForPromiseWithSignal(
             deps.serialize(sessionId, async () => {
               await validate(signal)
-              return reason === 'tools' || reason === 'replaced'
+              return reason === 'tools' || reason === 'replaced' || reason === 'account'
                 ? null
                 : deps.immediatePermission?.(sessionId)
             }),
@@ -156,6 +170,11 @@ export async function beginStructuredAgentSessionInputHandover(
               ) {
                 throw new Error('input continuation no longer owns its submission')
               }
+              if (reason === 'account') {
+                return (
+                  handover?.continueAccountMove(binding, signal, deps.startProviderChild) ?? null
+                )
+              }
               const latest = deps.immediatePermission?.(sessionId)
               const permissionAcquire =
                 (reason === 'auto' && latest === 'auto') ||
@@ -187,8 +206,8 @@ export async function beginStructuredAgentSessionInputHandover(
             }),
             signal
           )
-          if (!claim) {
-            return { kind: 'ready', isCurrent }
+          if (claim === 'hold' || !claim) {
+            return claim === 'hold' ? { kind: 'hold' } : { kind: 'ready', isCurrent }
           }
           const started = await waitForPromiseWithSignal(claim.outcome, signal)
           if (!started.ok) {
@@ -224,6 +243,7 @@ export async function beginStructuredAgentSessionInputHandover(
                 )
               }
               binding = current
+              handover?.setJoining(false)
               recorder = deps.recordRanOptions?.(sessionId, binding.fence)
               await rebind(current.fence)
               await validate(signal)
@@ -273,6 +293,7 @@ export async function beginStructuredAgentSessionInputHandover(
       workChanged: () => deps.workChanged?.(sessionId),
       holdClosedInput: (id, fence, cause) =>
         deps.holdClosedInput?.(sessionId, id, fence, cause) ?? Promise.resolve(),
+      ...handover?.hooks,
       settleEndedInput: async (owner) => {
         if (session.lastEndedChild && sameProviderChild(session.lastEndedChild, binding)) {
           await deps.settleLeftovers?.(sessionId, owner)

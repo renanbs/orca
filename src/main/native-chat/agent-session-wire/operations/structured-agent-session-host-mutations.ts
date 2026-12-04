@@ -13,13 +13,11 @@ import type {
   AgentSessionPromptResult,
   AgentSessionSendResult
 } from '../../../../shared/agent-session/agent-session-wire'
-import type { AgentJournalMessageItem } from '../../../../shared/agent-session/journal/agent-session-journal-types'
-import { sendTellingAdmitted } from './structured-agent-session-message-admitted'
+import type { AgentSessionPromptRequest } from './structured-agent-session-turns-prompt'
 import type {
   AgentSessionThreadGoalChange,
   AgentSessionThreadGoalResult
 } from '../../../../shared/agent-session/thread-goals/agent-session-thread-goal-wire'
-import type { AgentSessionPromptRequest } from './structured-agent-session-turns-prompt'
 import { refuseThreadGoalUnsupported, threadGoalPlan } from './structured-agent-session-thread-goal'
 import {
   mutateStructuredAgentSession,
@@ -64,26 +62,13 @@ import { AGENT_CHAT_PERMISSION_MODE_OPTION_ID } from '../../../../shared/agent-l
 export function sendStructuredAgentSessionTurn(
   context: StructuredAgentSessionMutationContext,
   caller: StructuredAgentSessionCaller,
-  params: {
+  params: StructuredSendAdmissionParams & {
     envelope: AgentSessionMutationEnvelope
-    body: AgentJournalMessageItem
     retryUnknown?: true
-    delivery?: 'queue-if-active'
-    queuedImageCards?: boolean
-    options?: Readonly<Record<string, string>>
-    selection?: Readonly<Record<string, string>>
-    /** Client send RPCs set origin=client for recovery; host mail/continuations/launch sends omit it. */
-    userSend?: true
-    /** Host-origin personal text, including launch prompts; other agents carry from instead. */
-    personsMessage?: true
     beforeRun?: () => void | Promise<void>
     /** The journal has the message: called as soon as its admission commits. */
     admitted?: () => void
-  } & Parameters<typeof sendTellingAdmitted>[2] &
-    Pick<
-      StructuredSendAdmissionParams,
-      'expectedContinuationLaunch' | 'expectedEpoch' | 'admitting'
-    >,
+  },
   arrival?: Parameters<typeof sendPreparation>[2]
 ): Promise<AgentSessionMutationResult<AgentSessionSendResult>> {
   const plan = sendPlan(params)
@@ -111,9 +96,7 @@ export function sendStructuredAgentSessionTurn(
             )
           }
           try {
-            const sent = await sendTellingAdmitted(context.deps, record, params, ctx, () =>
-              admitStructuredAgentSessionSend(context, ctx, params)
-            )
+            const sent = await admitStructuredAgentSessionSend(context, ctx, params)
             if (sent.ok) {
               params.admitted?.()
             } else {
@@ -121,11 +104,11 @@ export function sendStructuredAgentSessionTurn(
             }
             return sent
           } catch (error) {
-            const id = params.envelope.clientOperationId
-            const submission = await ctx.journal.reads.submission(id)
-            const queued = await ctx.journal.queuedMessages.get(id)
-            if (!submission && !queued) {
-              forgetNativeChatPrompt(ctx.journal, id)
+            if (
+              !(await ctx.journal.reads.submission(params.envelope.clientOperationId)) &&
+              !(await ctx.journal.queuedMessages.get(params.envelope.clientOperationId))
+            ) {
+              forgetNativeChatPrompt(ctx.journal, params.envelope.clientOperationId)
             }
             throw error
           }

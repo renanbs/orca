@@ -6,12 +6,8 @@ import type {
   AgentModelCatalogSource,
   AgentModelCatalogService
 } from '../../agent-model-catalog/agent-model-catalog-service-contract'
-import type { StructuredAgentSessionDeliveryLoop } from '../delivery/structured-agent-session-delivery-loop'
+import type { StructuredAgentSessionAccountMoveWakes } from '../delivery/structured-agent-session-account-wakes'
 import type { StructuredAgentSessionIdleSweepDeps } from '../termination/structured-agent-session-idle-sweep'
-import type {
-  OpenedStructuredAgentSessionConversation,
-  StructuredAgentSessionConversationOpenOptions
-} from './structured-agent-session-conversation-open'
 import type { createStructuredAgentSessionConversationLifetime } from '../termination/structured-agent-session-conversation-lifetime'
 import type { UnsentSendHold } from '../../agent-session-journal/queued-messages/journal-unsent-send-hold'
 import type { AgentSessionStopOutcome } from '../providers/structured-agent-session-adapter-stop'
@@ -295,6 +291,8 @@ export type StructuredAgentSessionHostDeps = {
     record: AgentSessionRecord,
     purpose?: 'read' | 'identity'
   ) => Promise<AgentSessionAccountHome | null>
+  /** Event-driven wakes for chats whose fresh sends wait on an account move. */
+  accountMoveWakes?: StructuredAgentSessionAccountMoveWakes
   /** The MCP servers a chat's agent launched with from Orca (a bot's own, the host list's), against
    *  what its next launch would get; a chat that got none never refreshes for tools. */
   launchTools?: {
@@ -359,6 +357,9 @@ export type AgentSessionHandoverContext = StructuredAgentSessionCommandHandoverC
     fence: number,
     cause: UnsentSendHold['cause']
   ) => Promise<void>
+  holdForAccountMove?: (clientMessageId: string, fence: number) => Promise<void>
+  onAdmitted?: (body: AgentJournalMessageItem) => void
+  onHandoverFinished?: () => void
   settleEndedInput?: (owner: () => void) => Promise<void>
   /** A message the agent took: a chat keeps, where it has none saved, the options it ran. */
   recordRanOptions?: ReturnType<StructuredAgentSessionRanRecorder>
@@ -371,24 +372,7 @@ export type StructuredAgentSessionConversationLifetime = ReturnType<
   typeof createStructuredAgentSessionConversationLifetime
 >
 
-export type StructuredAgentSessionConversationDelivery = {
-  loop: StructuredAgentSessionDeliveryLoop
-  /** The chat closed: a run it waited on stops being asked about for it. */
-  closed: (sessionId: string) => void
-  open: (
-    sessionId: string,
-    options?: StructuredAgentSessionConversationOpenOptions
-  ) => Promise<StructuredAgentSessionHostSession | null>
-  /** Queue commit wakes under serialization so they cannot race a loop’s stopping decision. */
-  afterCommit: (sessionId: string, journal: AgentSessionJournal) => void
-  /** Settle edges affect status/steer holds without rows or renewed idle activity. */
-  afterSettleEdge: (sessionId: string, journal: AgentSessionJournal) => void
-  dispose: () => void
-  adoptOpened: (
-    sessionId: string,
-    opened: OpenedStructuredAgentSessionConversation
-  ) => Promise<void>
-}
+export type { StructuredAgentSessionConversationDelivery } from '../delivery/structured-agent-session-host-delivery'
 
 /** A message a session took, as its host admitted it. */
 export type AdmittedMessage = {

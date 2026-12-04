@@ -15,6 +15,10 @@ export type JournalSendAdmission = {
   expectedContinuationLaunch?: JournalContinuationLaunch
   /** Refuses fresh admission if the conversation's public epoch changed before this write ran. */
   expectedEpoch?: string
+  /** Keep a fresh send in the queue while an outgoing account still owes work. */
+  forceQueue?: true
+  /** Let outgoing-account Continue pass fresh cards that wait for the selected account. */
+  passesAccountMoveCards?: true
 }
 
 export type JournalSendAdmissionResult =

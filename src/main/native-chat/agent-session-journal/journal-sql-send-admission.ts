@@ -169,7 +169,8 @@ export function applyJournalSqlSendAdmission(
         now: savedAt,
         automatic: false,
         steer: false,
-        mail: facts.mail
+        mail: facts.mail,
+        ...(operation.passesAccountMoveCards ? { skipFreshCards: true as const } : {})
       })
       if (next.kind === 'needs-custody') {
         return empty(next)
@@ -177,8 +178,8 @@ export function applyJournalSqlSendAdmission(
       queue = next.card !== null
     }
   }
-  // A message for another agent waits as a card, whose dispatch switches agents right before it.
-  if (input.targetSelection) {
+  // A message for another agent or a held account move waits as a card in the existing queue.
+  if (input.targetSelection || operation.forceQueue) {
     queue = true
   }
   if (
